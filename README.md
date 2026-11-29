@@ -11,7 +11,7 @@ pip install -r requirements.txt
 # 正常启动桌面端（独立窗口 + Windows 系统托盘）
 python main.py
 
-# 一键生成无黑框桌面快捷方式（同门拉取仓库后双击运行一次即可）
+# 一键初始化（自动创建 .venv + 安装依赖 + 生成无黑框桌面快捷方式，同门双击运行即可）
 .\create_shortcut.bat
 
 # 无 Docker Desktop / 单机联调测试模式（带模拟局域网节点）
