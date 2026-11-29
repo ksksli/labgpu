@@ -92,22 +92,20 @@ def list_network_interfaces() -> List[NetworkInterfaceInfo]:
 
 
 def detect_docker_vhdx_path() -> str:
-    """Auto-detect common Docker Desktop WSL2 docker_data.vhdx / ext4.vhdx paths, defaulting to D: drive."""
+    """Auto-detect Docker Desktop WSL2 docker_data.vhdx / ext4.vhdx, defaulting to %LOCALAPPDATA%\\Docker\\wsl\\disk\\docker_data.vhdx."""
     local_app = os.environ.get("LOCALAPPDATA", "")
     candidates = [
+        Path(local_app) / "Docker" / "wsl" / "disk" / "docker_data.vhdx",
+        Path(local_app) / "Docker" / "wsl" / "data" / "ext4.vhdx",
         Path(r"D:\DockerWSL\disk\docker_data.vhdx"),
         Path(r"D:\DockerWSL\data\ext4.vhdx"),
         Path(r"D:\Docker\wsl\disk\docker_data.vhdx"),
         Path(r"D:\Docker\wsl\data\ext4.vhdx"),
-        Path(local_app) / "Docker" / "wsl" / "disk" / "docker_data.vhdx",
-        Path(local_app) / "Docker" / "wsl" / "data" / "ext4.vhdx",
     ]
     for p in candidates:
         if p.exists():
             return str(p)
-    if os.path.exists("D:\\"):
-        return str(candidates[0])
-    return str(candidates[4])
+    return str(candidates[0])
 
 
 def ensure_ssh_keypair() -> Tuple[Path, Path, str]:
