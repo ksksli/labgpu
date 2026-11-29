@@ -26,5 +26,3 @@ pyinstaller --noconfirm --onedir --windowed --name LabGPU ^
   --add-data "frontend;frontend" ^
   main.py
 ```
-
-打包完成后，将 `dist\LabGPU\` 目录拷贝给同门，双击 `LabGPU.exe` 即可运行。
