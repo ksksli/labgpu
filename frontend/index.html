@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LabGPU</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Minimal HeroUI Top Navbar -->
+  <header class="navbar">
+    <div class="navbar-inner">
+      <div class="nav-left">
+        <nav class="hero-tabs" aria-label="主视图切换">
+          <button class="hero-tab active" data-view="pool">算力池</button>
+          <button class="hero-tab" data-view="space">本机空间</button>
+        </nav>
+      </div>
+
+      <div class="nav-right">
+        <div class="share-control" title="控制本机 GPU 是否允许他人借用">
+          <span id="nav-share-text">对外共享</span>
+          <label class="hero-switch">
+            <input type="checkbox" id="nav-share-toggle" checked />
+            <span class="hero-switch-track"></span>
+          </label>
+        </div>
+
+        <button class="btn-icon" id="btn-refresh" title="刷新局域网节点状态" aria-label="刷新">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+          </svg>
+        </button>
+
+        <button class="btn-icon" id="btn-open-settings" title="设置" aria-label="设置">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Single-Column Centered Main Area -->
+  <main class="container">
+    <!-- VIEW 1: 算力池 -->
+    <section class="view active" id="view-pool">
+      <div id="active-leases-slot"></div>
+      <div class="filter-bar" id="filter-bar"></div>
+      <div id="pool-list"></div>
+      <div id="offline-slot"></div>
+    </section>
+
+    <!-- VIEW 2: 本机空间 -->
+    <section class="view" id="view-space">
+      <h2 class="section-title">本机显卡</h2>
+      <div class="node-card" id="local-gpu-card"></div>
+
+      <h2 class="section-title">Docker 虚拟盘与临时目录</h2>
+      <div class="storage-card">
+        <div class="storage-header">
+          <div>
+            <span class="storage-big tabular" id="vhdx-total">—</span>
+            <span class="storage-sub" id="vhdx-name">docker_data.vhdx</span>
+          </div>
+          <span class="tabular" style="font-size:13px;color:var(--default-500);">
+            <span id="disk-drive">D:\</span> 剩余可用 <strong style="color:var(--foreground)" id="disk-free">—</strong>
+          </span>
+        </div>
+
+        <div class="stacked-bar">
+          <div class="stack-seg" id="seg-img" style="width: 0%; background: var(--primary);"></div>
+          <div class="stack-seg" id="seg-cache" style="width: 0%; background: var(--warning);"></div>
+          <div class="stack-seg" id="seg-temp" style="width: 0%; background: var(--success);"></div>
+          <div class="stack-seg" id="seg-void" style="width: 0%; background: var(--default-300);"></div>
+        </div>
+
+        <div class="legend-list tabular">
+          <span class="legend-item"><span class="swatch" style="background:var(--primary)"></span>已封装镜像 <strong id="leg-img">0 GB</strong></span>
+          <span class="legend-item"><span class="swatch" style="background:var(--warning)"></span>可回收缓存 <strong id="leg-cache">0 GB</strong></span>
+          <span class="legend-item"><span class="swatch" style="background:var(--success)"></span>临时目录 <strong id="leg-temp">0 GB</strong></span>
+          <span class="legend-item"><span class="swatch" style="background:var(--default-300)"></span>虚拟盘空洞 <strong id="leg-void">0 GB</strong></span>
+        </div>
+      </div>
+
+      <div class="cleanup-row">
+        <div class="cleanup-card">
+          <div>
+            <h4>常规清理</h4>
+            <p>清理悬空层、构建缓存与无用临时目录，保留常用镜像。</p>
+          </div>
+          <button class="btn btn-flat btn-sm" id="btn-clean">立即清理</button>
+        </div>
+
+        <div class="cleanup-card">
+          <div>
+            <h4>压缩虚拟盘</h4>
+            <p>重启 WSL2 并收缩 docker_data.vhdx，归还硬盘空洞。</p>
+          </div>
+          <button class="btn btn-solid btn-sm" id="btn-compact">开始压缩</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="backdrop" id="backdrop"></div>
+
+  <!-- Borrow Slide-over Drawer -->
+  <aside class="drawer" id="borrow-drawer" aria-label="借用显卡">
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-title" id="borrow-title">借用显卡</div>
+        <div style="font-size:12.5px;color:var(--default-500);margin-top:2px;" id="borrow-sub"></div>
+      </div>
+      <button class="btn-icon" id="borrow-close" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+      </button>
+    </div>
+
+    <div class="drawer-body">
+      <div id="borrow-config-step" class="form-stack">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <span style="font-size:13px;font-weight:600;">选择镜像</span>
+          <div class="hero-tabs" id="img-mode-tabs">
+            <button class="hero-tab active" data-mode="ready" style="padding:4px 10px;font-size:12px;">已有镜像</button>
+            <button class="hero-tab" data-mode="pull" style="padding:4px 10px;font-size:12px;">拉取新镜像</button>
+          </div>
+        </div>
+
+        <div id="ready-img-list" class="form-stack" style="gap:8px;"></div>
+
+        <div id="pull-img-panel" class="form-stack" style="display:none;">
+          <div class="field">
+            <label>镜像名称</label>
+            <input class="hero-input mono" id="pull-img-input" value="pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel" placeholder="输入 Docker 镜像名" />
+          </div>
+          <div id="preset-img-list" class="form-stack" style="gap:8px;"></div>
+        </div>
+      </div>
+
+      <div id="borrow-progress-step" class="form-stack" style="display:none;">
+        <div id="borrow-steps" class="form-stack" style="gap:9px;"></div>
+        <div class="terminal" id="borrow-term"></div>
+      </div>
+    </div>
+
+    <div class="drawer-foot">
+      <button class="btn btn-flat" id="borrow-cancel">取消</button>
+      <button class="btn btn-solid" id="borrow-submit">确认借用</button>
+    </div>
+  </aside>
+
+  <!-- Settings Slide-over Drawer -->
+  <aside class="drawer" id="settings-drawer" aria-label="设置">
+    <div class="drawer-head">
+      <div class="drawer-title">设置</div>
+      <button class="btn-icon" id="settings-close" aria-label="关闭">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+      </button>
+    </div>
+
+    <div class="drawer-body">
+      <div>
+        <div class="form-section-title">设备与身份</div>
+        <div class="form-stack">
+          <div class="field-row">
+            <div class="field">
+              <label>本机设备名</label>
+              <input class="hero-input" id="cfg-node-name" />
+            </div>
+            <div class="field">
+              <label>借用人署名</label>
+              <input class="hero-input" id="cfg-user" />
+            </div>
+          </div>
+          <div class="field">
+            <label>本机 SSH 公钥</label>
+            <div style="display:flex;gap:8px;">
+              <input class="hero-input mono" id="cfg-key-path" readonly />
+              <button class="btn btn-flat" id="btn-copy-pubkey" style="flex-shrink:0;">复制</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="form-section-title">网络与发现</div>
+        <div class="form-stack">
+          <div class="field">
+            <label>局域网网卡</label>
+            <select class="hero-select" id="cfg-nic"></select>
+          </div>
+          <div class="field">
+            <label>静态节点 IP（UDP 受限时备用）</label>
+            <div class="peer-list" id="peer-list"></div>
+            <div style="display:flex;gap:8px;">
+              <input class="hero-input mono" id="peer-input" placeholder="192.168.1.150" />
+              <button class="btn btn-flat" id="btn-add-peer" style="flex-shrink:0;">添加</button>
+            </div>
+          </div>
+          <div class="field">
+            <label>局域网共享口令（可选）</label>
+            <input class="hero-input" id="cfg-token" placeholder="留空表示局域网免密" />
+          </div>
+          <div class="inline-switch-row">
+            <span>Windows 防火墙端口</span>
+            <button class="btn btn-bordered btn-sm" id="btn-firewall">一键放行</button>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="form-section-title">机主保护与路径</div>
+        <div class="form-stack">
+          <div class="field-row-3 tabular">
+            <div class="field">
+              <label>最大 CPU 核数</label>
+              <input class="hero-input" id="cfg-cpu" type="number" min="1" />
+            </div>
+            <div class="field">
+              <label>最大内存 (GB)</label>
+              <input class="hero-input" id="cfg-mem" type="number" min="2" />
+            </div>
+            <div class="field">
+              <label>自用阈值 (MB)</label>
+              <input class="hero-input" id="cfg-vram" type="number" step="256" min="256" />
+            </div>
+          </div>
+          <div class="field">
+            <label>临时工作目录</label>
+            <input class="hero-input mono" id="cfg-temp-dir" />
+          </div>
+          <div class="field">
+            <label>docker_data.vhdx 路径</label>
+            <div style="display:flex;gap:8px;">
+              <input class="hero-input mono" id="cfg-vhdx" />
+              <button class="btn btn-flat" id="btn-detect-vhdx" style="flex-shrink:0;">探测</button>
+            </div>
+          </div>
+          <div class="inline-switch-row">
+            <span>封装 SSH 时使用国内 APT 镜像源</span>
+            <label class="hero-switch">
+              <input type="checkbox" id="cfg-apt-mirror" checked />
+              <span class="hero-switch-track"></span>
+            </label>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="drawer-foot">
+      <button class="btn btn-flat" id="settings-cancel">取消</button>
+      <button class="btn btn-solid" id="settings-save">保存</button>
+    </div>
+  </aside>
+
+  <!-- Release Confirmation Modal -->
+  <dialog class="hero-modal" id="release-modal">
+    <div class="modal-body">
+      <h3 id="modal-title">确认释放此显卡？</h3>
+      <p id="modal-desc"></p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-flat btn-sm" id="modal-cancel">取消</button>
+      <button class="btn btn-danger btn-sm" id="modal-confirm">确认释放</button>
+    </div>
+  </dialog>
+
+  <div class="toast-wrap" id="toast-wrap"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
