@@ -30,22 +30,26 @@ logging.basicConfig(
 logger = logging.getLogger("labgpu.main")
 
 
-def _hide_windows_titlebar_icon(window_title: str) -> None:
-    """Remove the default Python icon from the Windows native window titlebar."""
+def _get_ico_path() -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / "assets" / "labgpu.ico"
+
+
+def _apply_windows_app_icon(window_title: str) -> None:
+    """Apply LabGPU's custom .ico to the Windows titlebar and taskbar (replacing the Python icon)."""
     if sys.platform != "win32":
+        return
+    ico_path = _get_ico_path()
+    if not ico_path.exists():
         return
     try:
         user32 = ctypes.windll.user32
-        GWL_EXSTYLE = -20
-        WS_EX_DLGMODALFRAME = 0x00000001
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
         WM_SETICON = 0x0080
-        SWP_NOSIZE = 0x0001
-        SWP_NOMOVE = 0x0002
-        SWP_NOZORDER = 0x0004
-        SWP_FRAMECHANGED = 0x0020
 
         hwnd = None
-        for _ in range(15):
+        for _ in range(20):
             hwnd = user32.FindWindowW(None, window_title)
             if hwnd:
                 break
@@ -53,16 +57,14 @@ def _hide_windows_titlebar_icon(window_title: str) -> None:
         if not hwnd:
             return
 
-        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_DLGMODALFRAME)
-        user32.SendMessageW(hwnd, WM_SETICON, 0, 0)
-        user32.SendMessageW(hwnd, WM_SETICON, 1, 0)
-        user32.SetWindowPos(
-            hwnd, 0, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
-        )
+        hicon_small = user32.LoadImageW(0, str(ico_path), IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+        hicon_big = user32.LoadImageW(0, str(ico_path), IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+        if hicon_small:
+            user32.SendMessageW(hwnd, WM_SETICON, 0, hicon_small)
+        if hicon_big:
+            user32.SendMessageW(hwnd, WM_SETICON, 1, hicon_big)
     except Exception as exc:
-        logger.debug("Could not hide window icon: %s", exc)
+        logger.debug("Could not apply window icon: %s", exc)
 
 
 def _make_tray_icon_image(color_hex: str):
@@ -204,7 +206,7 @@ class DesktopShell:
             return True
 
         def on_shown():
-            threading.Thread(target=_hide_windows_titlebar_icon, args=("LabGPU",), daemon=True).start()
+            threading.Thread(target=_apply_windows_app_icon, args=("LabGPU",), daemon=True).start()
 
         self.window.events.shown += on_shown
         self.window.events.closing += on_closing
@@ -212,6 +214,11 @@ class DesktopShell:
 
 
 def main():
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LabGPU.Desktop.App")
+        except Exception:
+            pass
     parser = argparse.ArgumentParser(description="LabGPU — 局域网 GPU 静态共享工具")
     parser.add_argument("--port", type=int, default=None, help="Override local HTTP port")
     parser.add_argument("--mock", action="store_true", help="Enable mock LAN peers & mock Docker for local testing")

@@ -25,7 +25,8 @@ python main.py --browser --mock
 
 ```powershell
 pip install pyinstaller
-pyinstaller --noconfirm --onedir --windowed --name LabGPU ^
+pyinstaller --noconfirm --onedir --windowed --name LabGPU --icon assets/labgpu.ico ^
   --add-data "frontend;frontend" ^
+  --add-data "assets;assets" ^
   main.py
 ```
