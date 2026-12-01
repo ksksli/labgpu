@@ -413,7 +413,7 @@ function renderLocalSpace() {
   document.getElementById('local-images-count').textContent = wrapped.length ? `· ${wrapped.length}` : '';
   const imgCard = document.getElementById('local-images-card');
   if (!wrapped.length) {
-    imgCard.innerHTML = `<div style="padding:20px 18px;color:var(--default-500);font-size:13px;">暂无已封装镜像，点击右上角「拉取新镜像」提前预装。</div>`;
+    imgCard.innerHTML = `<div style="padding:20px 18px;color:var(--default-500);font-size:13px;">暂无本地镜像</div>`;
   } else {
     imgCard.innerHTML = wrapped.map(img => `
       <div class="local-img-row">
@@ -559,8 +559,8 @@ function openLocalPrepull() {
   appState.activeTask = null;
   appState.imgMode = 'pull';
 
-  document.getElementById('borrow-title').textContent = '拉取本机镜像';
-  document.getElementById('borrow-sub').textContent = '拉取并封装 SSH，完成后同门借用可直接秒开';
+  document.getElementById('borrow-title').textContent = '拉取新镜像';
+  document.getElementById('borrow-sub').textContent = '';
   document.getElementById('img-mode-tabs').style.display = 'none';
   document.getElementById('borrow-submit').textContent = '开始拉取';
 
@@ -760,7 +760,7 @@ async function pollBuildTask() {
       await loadOverview();
       if (isLocal) {
         await loadStorage();
-        showToast('本机镜像预装完成，同门借用可直接秒开');
+        showToast('镜像拉取完成');
       } else {
         showToast(`借用成功：ssh ${t.lease?.alias || ''}`);
       }
