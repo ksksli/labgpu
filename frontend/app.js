@@ -11,6 +11,7 @@ const appState = {
   filter: 'all',
   activeView: 'pool',
   expandedLeases: new Set(),
+  shownPasswords: new Set(),
   staticPeersDraft: [],
   borrowTarget: null,
   selectedImg: '',
@@ -120,6 +121,7 @@ function renderActiveLeases() {
   slot.innerHTML = leases.map(l => {
     const key = `${l.node_id}-${l.gpu_index}`;
     const isOpen = appState.expandedLeases.has(key);
+    const pwdShown = appState.shownPasswords.has(key);
     const agentText = `SSH 连接命令: ssh ${l.alias}\n地址: root@${l.ip} -p ${l.ssh_port}\n工作目录: /workspace`;
     return `
       <div class="lease-banner">
@@ -152,9 +154,9 @@ function renderActiveLeases() {
             <div class="detail-item">
               <label>备用密码</label>
               <div class="detail-box">
-                <span id="pwd-${escapeHtml(key)}" data-real="${escapeHtml(l.password)}" data-show="0">••••••••••••</span>
+                <span id="pwd-${escapeHtml(key)}">${pwdShown ? escapeHtml(l.password) : '••••••••••••'}</span>
                 <div style="display:flex;gap:4px;">
-                  <button class="btn btn-flat btn-sm" style="height:22px;padding:0 7px;font-size:11px;" data-toggle-pwd="${escapeHtml(key)}">显示</button>
+                  <button class="btn btn-flat btn-sm" style="height:22px;padding:0 7px;font-size:11px;" data-toggle-pwd="${escapeHtml(key)}">${pwdShown ? '隐藏' : '显示'}</button>
                   <button class="btn btn-flat btn-sm" style="height:22px;padding:0 7px;font-size:11px;" data-copy-pwd="${escapeHtml(l.password)}">复制</button>
                 </div>
               </div>
@@ -191,10 +193,10 @@ function renderActiveLeases() {
   });
   slot.querySelectorAll('[data-toggle-pwd]').forEach(btn => {
     btn.addEventListener('click', () => {
-      const el = document.getElementById(`pwd-${btn.dataset.togglePwd}`);
-      const shown = el.dataset.show === '1';
-      el.textContent = shown ? '••••••••••••' : el.dataset.real;
-      el.dataset.show = shown ? '0' : '1';
+      const k = btn.dataset.togglePwd;
+      if (appState.shownPasswords.has(k)) appState.shownPasswords.delete(k);
+      else appState.shownPasswords.add(k);
+      renderActiveLeases();
     });
   });
   slot.querySelectorAll('[data-copy-pwd]').forEach(btn => {
@@ -671,6 +673,7 @@ async function pollBuildTask() {
       clearInterval(appState.taskPollTimer);
       appState.taskPollTimer = null;
       appState.activeTask = null;
+      document.getElementById('borrow-cancel').textContent = '关闭';
       showToast(t.error || '任务已结束');
     }
   } catch (err) {
@@ -723,11 +726,10 @@ document.getElementById('btn-compact').addEventListener('click', async function 
   try {
     const res = await api('/api/ui/storage/compact', { method: 'POST' });
     showToast(res.message || '已启动虚拟盘压缩');
-    await loadStorage();
   } catch (err) {
     showToast(err.message);
   } finally {
-    this.disabled = false;
+    await loadStorage();
   }
 });
 

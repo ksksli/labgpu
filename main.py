@@ -213,6 +213,42 @@ class DesktopShell:
         webview.start(debug=False)
 
 
+def _bring_existing_window_to_front(window_title: str) -> bool:
+    """If another LabGPU desktop window already exists (even hidden in tray), restore and focus it."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW(None, window_title)
+        if hwnd:
+            SW_SHOW = 5
+            SW_RESTORE = 9
+            user32.ShowWindow(hwnd, SW_SHOW)
+            user32.ShowWindow(hwnd, SW_RESTORE)
+            user32.SetForegroundWindow(hwnd)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _acquire_single_instance_mutex(port: int):
+    """Acquire a Windows named mutex to prevent duplicate desktop instances on the same port."""
+    if sys.platform != "win32":
+        return None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        ERROR_ALREADY_EXISTS = 183
+        mutex = kernel32.CreateMutexW(None, False, f"Global\\LabGPU_SingleInstance_{port}")
+        if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+            if mutex:
+                kernel32.CloseHandle(mutex)
+            return False
+        return mutex
+    except Exception:
+        return None
+
+
 def main():
     if sys.platform == "win32":
         try:
@@ -231,6 +267,13 @@ def main():
     port = args.port or cfg.http_port
     if args.port and args.port != cfg.http_port:
         ctx.config_mgr.update({"http_port": args.port})
+
+    _instance_mutex = None
+    if not args.browser:
+        _instance_mutex = _acquire_single_instance_mutex(port)
+        if _instance_mutex is False:
+            _bring_existing_window_to_front("LabGPU")
+            return
 
     ctx.start()
     fastapi_app = create_app(ctx)

@@ -521,6 +521,9 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
     def ui_update_config(patch: dict):
         updated = ctx.config_mgr.update(patch)
         ctx.telemetry_mgr.poll_once()
+        if "static_peers" in patch:
+            import threading
+            threading.Thread(target=ctx.discovery_mgr.poll_static_peers_once, daemon=True).start()
         return {"config": updated.model_dump()}
 
     @app.get("/api/ui/detect-vhdx")

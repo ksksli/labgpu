@@ -181,8 +181,9 @@ class ConfigManager:
                 if not cfg.client_id:
                     cfg.client_id = f"cli-{uuid.uuid4().hex[:10]}"
                     changed = True
-                if not cfg.bind_ip:
-                    nics = list_network_interfaces()
+                nics = list_network_interfaces()
+                valid_ips = {n.ip for n in nics}
+                if not cfg.bind_ip or cfg.bind_ip not in valid_ips:
                     cfg.bind_ip = nics[0].ip if nics else "127.0.0.1"
                     changed = True
                 if not cfg.docker_vhdx_path:
