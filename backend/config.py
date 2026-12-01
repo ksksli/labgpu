@@ -92,20 +92,72 @@ def list_network_interfaces() -> List[NetworkInterfaceInfo]:
 
 
 def detect_docker_vhdx_path() -> str:
-    """Auto-detect Docker Desktop WSL2 docker_data.vhdx / ext4.vhdx, defaulting to %LOCALAPPDATA%\\Docker\\wsl\\disk\\docker_data.vhdx."""
+    """Auto-detect Docker Desktop WSL2 docker_data.vhdx / ext4.vhdx via Docker settings, WSL registry, and common paths."""
     local_app = os.environ.get("LOCALAPPDATA", "")
-    candidates = [
-        Path(local_app) / "Docker" / "wsl" / "disk" / "docker_data.vhdx",
+    app_data = os.environ.get("APPDATA", "")
+    candidates: List[Path] = []
+
+    # 1. Read Docker Desktop settings-store.json (DataFolder) if available
+    if app_data:
+        for fname in ("settings-store.json", "settings.json"):
+            cfg_file = Path(app_data) / "Docker" / fname
+            if cfg_file.exists():
+                try:
+                    data = json.loads(cfg_file.read_text(encoding="utf-8"))
+                    data_folder = data.get("DataFolder") or data.get("dataFolder") or ""
+                    if data_folder:
+                        base = Path(data_folder)
+                        candidates.extend([
+                            base / "disk" / "docker_data.vhdx",
+                            base / "data" / "ext4.vhdx",
+                            base / "docker_data.vhdx",
+                            base / "ext4.vhdx",
+                        ])
+                except Exception:
+                    pass
+
+    # 2. Read Windows WSL Lxss registry for docker-desktop-data / docker-desktop
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Lxss") as root:
+                i = 0
+                while True:
+                    try:
+                        sub_name = winreg.EnumKey(root, i)
+                        i += 1
+                    except OSError:
+                        break
+                    with winreg.OpenKey(root, sub_name) as sub:
+                        try:
+                            dist, _ = winreg.QueryValueEx(sub, "DistributionName")
+                            base_path, _ = winreg.QueryValueEx(sub, "BasePath")
+                        except OSError:
+                            continue
+                        if str(dist).lower() in ("docker-desktop-data", "docker-desktop"):
+                            clean = str(base_path).lstrip("\\?\\")
+                            if clean.startswith("?\\"):
+                                clean = clean[2:]
+                            bp = Path(clean)
+                            candidates.extend([bp / "ext4.vhdx", bp / "docker_data.vhdx"])
+        except Exception:
+            pass
+
+    # 3. Standard default & common D: drive paths
+    default_path = Path(local_app) / "Docker" / "wsl" / "disk" / "docker_data.vhdx"
+    candidates.extend([
+        default_path,
         Path(local_app) / "Docker" / "wsl" / "data" / "ext4.vhdx",
         Path(r"D:\DockerWSL\disk\docker_data.vhdx"),
         Path(r"D:\DockerWSL\data\ext4.vhdx"),
         Path(r"D:\Docker\wsl\disk\docker_data.vhdx"),
         Path(r"D:\Docker\wsl\data\ext4.vhdx"),
-    ]
+    ])
+
     for p in candidates:
         if p.exists():
             return str(p)
-    return str(candidates[0])
+    return str(default_path)
 
 
 def ensure_ssh_keypair() -> Tuple[Path, Path, str]:
