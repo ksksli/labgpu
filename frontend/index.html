@@ -102,6 +102,12 @@
           <button class="btn btn-solid btn-sm" id="btn-compact">开始压缩</button>
         </div>
       </div>
+
+      <div class="section-head-row">
+        <h2 class="section-title" style="margin:0;">本机镜像 <span id="local-images-count" style="color:var(--default-400);font-weight:500;"></span></h2>
+        <button class="btn btn-solid btn-sm" id="btn-prepull-local">拉取新镜像</button>
+      </div>
+      <div class="node-card" id="local-images-card"></div>
     </section>
   </main>
 
@@ -134,7 +140,7 @@
         <div id="pull-img-panel" class="form-stack" style="display:none;">
           <div class="field">
             <label>镜像名称</label>
-            <input class="hero-input mono" id="pull-img-input" value="pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel" placeholder="输入 Docker 镜像名" />
+            <input class="hero-input mono" id="pull-img-input" value="pytorch/pytorch:2.7.1-cuda12.8-cudnn9-devel" placeholder="输入 Docker 镜像名" />
           </div>
           <div id="preset-img-list" class="form-stack" style="gap:8px;"></div>
         </div>

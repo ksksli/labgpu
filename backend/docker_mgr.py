@@ -514,6 +514,132 @@ class DockerManager:
                 return True
             return False
 
+    def start_prepull_image(self, base_image: str) -> str:
+        """Pre-pull a base image and build its labgpu-ssh wrapper locally without starting a container."""
+        image_clean = base_image.strip()
+        if not image_clean:
+            raise RuntimeError("镜像名称不能为空")
+        if not self.is_available():
+            raise RuntimeError("本机 Docker Desktop 未运行")
+
+        task_id = f"img_{uuid.uuid4().hex[:8]}"
+        target_image = wrapped_image_name(image_clean)
+        task_state = BuildTaskState(
+            task_id=task_id,
+            gpu_index=-1,
+            image=image_clean,
+            stage="pulling",
+            progress=5,
+            logs=[f"[labgpu] 开始预装镜像 {image_clean} …"],
+        )
+        with self._lock:
+            self._tasks[task_id] = task_state
+
+        t = threading.Thread(
+            target=self._async_prepull_only,
+            args=(task_id, image_clean, target_image),
+            name=f"prepull-{task_id}",
+            daemon=True,
+        )
+        t.start()
+        return task_id
+
+    def _async_prepull_only(self, task_id: str, base_image: str, target_image: str) -> None:
+        try:
+            if self._mock_mode:
+                self._append_task_log(task_id, f"[docker] Pulling {base_image} ...", stage="pulling", progress=30)
+                time.sleep(0.8)
+                if task_id in self._cancelled_tasks:
+                    self._append_task_log(task_id, "[labgpu] 任务已取消", stage="cancelled")
+                    return
+                self._append_task_log(task_id, f"[build] 正在封装 SSH 镜像 {target_image} ...", stage="building_ssh", progress=70)
+                time.sleep(0.8)
+                if task_id in self._cancelled_tasks:
+                    self._append_task_log(task_id, "[labgpu] 任务已取消", stage="cancelled")
+                    return
+                if not any(i.name == target_image for i in self._mock_images):
+                    self._mock_images.insert(0, ReadyImageInfo(name=target_image, size_mb=9420.8, is_wrapped=True))
+                self._append_task_log(task_id, f"[labgpu] 预装完成：{target_image}（已就绪，可秒开）", stage="done", progress=100)
+                return
+
+            assert self._client is not None
+            cfg = self._config_mgr.get()
+
+            base_exists = False
+            try:
+                self._client.images.get(base_image)
+                base_exists = True
+            except ImageNotFound:
+                base_exists = False
+
+            if not base_exists:
+                self._append_task_log(task_id, f"[docker] 正在拉取基础镜像 {base_image} ...", stage="pulling", progress=15)
+                for chunk in self._client.api.pull(base_image, stream=True, decode=True):
+                    if task_id in self._cancelled_tasks:
+                        self._append_task_log(task_id, "[labgpu] 任务已取消", stage="cancelled")
+                        return
+                    status = chunk.get("status", "")
+                    prog = chunk.get("progress", "")
+                    if status:
+                        self._append_task_log(task_id, f"{status} {prog}".strip())
+                self._append_task_log(task_id, "[docker] 基础镜像拉取完成", progress=55)
+            else:
+                self._append_task_log(task_id, "[docker] 本地已存在基础镜像，跳过拉取", progress=55)
+
+            if task_id in self._cancelled_tasks:
+                self._append_task_log(task_id, "[labgpu] 任务已取消", stage="cancelled")
+                return
+
+            self._append_task_log(task_id, f"[build] 构建 SSH 封装镜像 {target_image} ...", stage="building_ssh", progress=65)
+            context_tar = _build_context_tar(base_image, cfg.use_china_apt_mirror)
+            for chunk in self._client.api.build(
+                fileobj=context_tar,
+                custom_context=True,
+                tag=target_image,
+                rm=True,
+                decode=True,
+            ):
+                if task_id in self._cancelled_tasks:
+                    self._append_task_log(task_id, "[labgpu] 任务已取消", stage="cancelled")
+                    return
+                if "stream" in chunk:
+                    line = chunk["stream"].strip()
+                    if line:
+                        self._append_task_log(task_id, line)
+                elif "error" in chunk:
+                    raise RuntimeError(chunk["error"])
+
+            with self._lock:
+                self._images_cache_ts = 0.0
+            self._append_task_log(task_id, f"[labgpu] 预装完成：{target_image}（已就绪，可秒开）", stage="done", progress=100)
+        except Exception as exc:
+            logger.exception("Prepull task %s failed", task_id)
+            with self._lock:
+                task = self._tasks.get(task_id)
+                if task:
+                    task.stage = "failed"
+                    task.error = str(exc)
+                    task.logs.append(f"[error] {exc}")
+
+    def delete_image(self, image_name: str) -> bool:
+        """Delete a locally cached LabGPU wrapped image if not in use by an active lease."""
+        with self._lock:
+            for lease in self._leases.values():
+                if lease.image == image_name:
+                    raise RuntimeError("该镜像正被运行中的容器使用，无法删除")
+
+        if self._mock_mode:
+            before = len(self._mock_images)
+            self._mock_images = [i for i in self._mock_images if i.name != image_name]
+            return len(self._mock_images) < before
+
+        if not self.is_available() or self._client is None:
+            raise RuntimeError("本机 Docker Desktop 未运行")
+        self._client.images.remove(image=image_name, force=False)
+        with self._lock:
+            self._images_cache_ts = 0.0
+        return True
+
     def release_lease(self, gpu_index: int, client_id: Optional[str] = None, force: bool = False) -> bool:
         gpu_lock = self._get_gpu_lock(gpu_index)
         with gpu_lock:

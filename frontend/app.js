@@ -1,6 +1,7 @@
 const PRESETS = [
+  'pytorch/pytorch:2.7.1-cuda12.8-cudnn9-devel',
   'pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel',
-  'nvcr.io/nvidia/pytorch:24.09-py3',
+  'pytorch/pytorch:2.3.1-cuda11.8-cudnn8-devel',
   'vllm/vllm-openai:latest'
 ];
 
@@ -13,6 +14,7 @@ const appState = {
   expandedLeases: new Set(),
   shownPasswords: new Set(),
   staticPeersDraft: [],
+  drawerMode: 'borrow', // 'borrow' | 'prepull'
   borrowTarget: null,
   selectedImg: '',
   imgMode: 'ready',
@@ -410,6 +412,40 @@ function renderLocalSpace() {
       }
     });
   }
+
+  // Render local wrapped images list
+  const wrapped = (self.ready_images || []).filter(i => i.is_wrapped);
+  document.getElementById('local-images-count').textContent = wrapped.length ? `· ${wrapped.length}` : '';
+  const imgCard = document.getElementById('local-images-card');
+  if (!wrapped.length) {
+    imgCard.innerHTML = `<div style="padding:20px 18px;color:var(--default-500);font-size:13px;">暂无已封装镜像，点击右上角「拉取新镜像」提前预装。</div>`;
+  } else {
+    imgCard.innerHTML = wrapped.map(img => `
+      <div class="local-img-row">
+        <span class="mono" style="font-size:13px;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(img.name)}</span>
+        <div style="display:flex;align-items:center;gap:14px;flex-shrink:0;">
+          <span class="tabular" style="font-size:12.5px;color:var(--default-500);">${(img.size_mb / 1024).toFixed(1)} GB</span>
+          <button class="btn btn-danger-flat btn-sm" data-del-img="${escapeHtml(img.name)}">删除</button>
+        </div>
+      </div>
+    `).join('');
+
+    imgCard.querySelectorAll('[data-del-img]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const name = btn.dataset.delImg;
+        btn.disabled = true;
+        try {
+          await api('/api/ui/local/images/delete', { method: 'POST', body: JSON.stringify({ image: name }) });
+          showToast(`已删除镜像 ${name}`);
+          await loadOverview();
+          await loadStorage();
+        } catch (err) {
+          btn.disabled = false;
+          showToast(err.message);
+        }
+      });
+    });
+  }
 }
 
 function renderStorage() {
@@ -491,13 +527,14 @@ document.getElementById('borrow-close').addEventListener('click', closeAllDrawer
 document.getElementById('settings-close').addEventListener('click', closeAllDrawers);
 document.getElementById('settings-cancel').addEventListener('click', closeAllDrawers);
 
-// --- Borrow Drawer ---
+// --- Borrow / Local Prepull Drawer ---
 function openBorrow(nodeId, gpuIndex) {
   const node = (appState.overview?.peers || []).find(n => n.node_id === nodeId);
   if (!node) return;
   const gpu = (node.gpus || []).find(g => g.index === gpuIndex);
   if (!gpu) return;
 
+  appState.drawerMode = 'borrow';
   appState.borrowTarget = { node, gpu };
   appState.activeTask = null;
   const ready = node.ready_images || [];
@@ -506,6 +543,8 @@ function openBorrow(nodeId, gpuIndex) {
 
   document.getElementById('borrow-title').textContent = `借用 ${node.node_name} · GPU ${gpu.index}`;
   document.getElementById('borrow-sub').textContent = `${gpu.model} (${Math.round(gpu.total_vram_mb / 1024)} GB)`;
+  document.getElementById('img-mode-tabs').style.display = 'inline-flex';
+  document.getElementById('borrow-submit').textContent = '确认借用';
 
   syncImgModeTabs();
   document.getElementById('borrow-config-step').style.display = 'flex';
@@ -518,6 +557,31 @@ function openBorrow(nodeId, gpuIndex) {
   backdrop.classList.add('open');
   borrowDrawer.classList.add('open');
 }
+
+function openLocalPrepull() {
+  appState.drawerMode = 'prepull';
+  appState.borrowTarget = null;
+  appState.activeTask = null;
+  appState.imgMode = 'pull';
+
+  document.getElementById('borrow-title').textContent = '拉取本机镜像';
+  document.getElementById('borrow-sub').textContent = '拉取并封装 SSH，完成后同门借用可直接秒开';
+  document.getElementById('img-mode-tabs').style.display = 'none';
+  document.getElementById('borrow-submit').textContent = '开始拉取';
+
+  syncImgModeTabs();
+  document.getElementById('borrow-config-step').style.display = 'flex';
+  document.getElementById('borrow-progress-step').style.display = 'none';
+  document.getElementById('borrow-submit').style.display = 'inline-flex';
+  document.getElementById('borrow-submit').disabled = false;
+  document.getElementById('borrow-cancel').textContent = '取消';
+
+  renderReadyImages();
+  backdrop.classList.add('open');
+  borrowDrawer.classList.add('open');
+}
+
+document.getElementById('btn-prepull-local').addEventListener('click', openLocalPrepull);
 
 function syncImgModeTabs() {
   document.querySelectorAll('#img-mode-tabs .hero-tab').forEach(b => {
@@ -570,7 +634,11 @@ document.querySelectorAll('#img-mode-tabs .hero-tab').forEach(btn => {
 document.getElementById('borrow-cancel').addEventListener('click', async () => {
   if (appState.activeTask) {
     try {
-      await api('/api/ui/borrow/cancel', { method: 'POST', body: JSON.stringify(appState.activeTask) });
+      if (appState.activeTask.localPrepull) {
+        await api(`/api/ui/local/images/tasks/${appState.activeTask.task_id}/cancel`, { method: 'POST' });
+      } else {
+        await api('/api/ui/borrow/cancel', { method: 'POST', body: JSON.stringify(appState.activeTask) });
+      }
       showToast('已取消镜像拉取任务');
     } catch (_) {}
     appState.activeTask = null;
@@ -579,6 +647,34 @@ document.getElementById('borrow-cancel').addEventListener('click', async () => {
 });
 
 document.getElementById('borrow-submit').addEventListener('click', async () => {
+  const submitBtn = document.getElementById('borrow-submit');
+
+  if (appState.drawerMode === 'prepull') {
+    const image = document.getElementById('pull-img-input').value.trim();
+    if (!image) {
+      showToast('请输入 Docker 镜像名');
+      return;
+    }
+    submitBtn.disabled = true;
+    try {
+      const res = await api('/api/ui/local/images/pull', {
+        method: 'POST',
+        body: JSON.stringify({ image })
+      });
+      appState.activeTask = { localPrepull: true, task_id: res.task_id };
+      document.getElementById('borrow-config-step').style.display = 'none';
+      document.getElementById('borrow-progress-step').style.display = 'flex';
+      submitBtn.style.display = 'none';
+      document.getElementById('borrow-cancel').textContent = '取消任务';
+      pollBuildTask();
+      appState.taskPollTimer = setInterval(pollBuildTask, 1000);
+    } catch (err) {
+      submitBtn.disabled = false;
+      showToast(err.message);
+    }
+    return;
+  }
+
   const { node, gpu } = appState.borrowTarget;
   const image = appState.imgMode === 'ready'
     ? appState.selectedImg
@@ -589,7 +685,6 @@ document.getElementById('borrow-submit').addEventListener('click', async () => {
     return;
   }
 
-  const submitBtn = document.getElementById('borrow-submit');
   submitBtn.disabled = true;
 
   try {
@@ -615,6 +710,7 @@ document.getElementById('borrow-submit').addEventListener('click', async () => {
 
     // Async build progress
     appState.activeTask = {
+      localPrepull: false,
       node_id: node.node_id,
       node_name: node.node_name,
       ip: node.ip,
@@ -636,15 +732,24 @@ document.getElementById('borrow-submit').addEventListener('click', async () => {
 async function pollBuildTask() {
   if (!appState.activeTask) return;
   try {
-    const t = await api('/api/ui/borrow/task', {
-      method: 'POST',
-      body: JSON.stringify(appState.activeTask)
-    });
-    const stages = [
-      { key: 'pulling', label: '拉取基础镜像' },
-      { key: 'building_ssh', label: '封装 SSH 环境' },
-      { key: 'starting', label: '启动容器并同步 ~/.ssh/config' }
-    ];
+    const isLocal = !!appState.activeTask.localPrepull;
+    const t = isLocal
+      ? await api(`/api/ui/local/images/tasks/${appState.activeTask.task_id}`)
+      : await api('/api/ui/borrow/task', {
+          method: 'POST',
+          body: JSON.stringify(appState.activeTask)
+        });
+
+    const stages = isLocal
+      ? [
+          { key: 'pulling', label: '拉取基础镜像' },
+          { key: 'building_ssh', label: '封装 SSH 环境' }
+        ]
+      : [
+          { key: 'pulling', label: '拉取基础镜像' },
+          { key: 'building_ssh', label: '封装 SSH 环境' },
+          { key: 'starting', label: '启动容器并同步 ~/.ssh/config' }
+        ];
     const order = { pulling: 0, building_ssh: 1, starting: 2, done: 3 };
     const idx = order[t.stage] ?? 0;
 
@@ -657,7 +762,7 @@ async function pollBuildTask() {
 
     const term = document.getElementById('borrow-term');
     term.innerHTML = (t.logs || []).map(line => {
-      const cls = line.includes('[error]') ? 'err' : line.includes('成功') || line.includes('就绪') ? 'ok' : '';
+      const cls = line.includes('[error]') ? 'err' : line.includes('成功') || line.includes('就绪') || line.includes('完成') ? 'ok' : '';
       return `<div class="${cls}">${escapeHtml(line)}</div>`;
     }).join('');
     term.scrollTop = term.scrollHeight;
@@ -668,7 +773,12 @@ async function pollBuildTask() {
       appState.activeTask = null;
       closeAllDrawers();
       await loadOverview();
-      showToast(`借用成功：ssh ${t.lease?.alias || ''}`);
+      if (isLocal) {
+        await loadStorage();
+        showToast('本机镜像预装完成，同门借用可直接秒开');
+      } else {
+        showToast(`借用成功：ssh ${t.lease?.alias || ''}`);
+      }
     } else if (t.stage === 'failed' || t.stage === 'cancelled') {
       clearInterval(appState.taskPollTimer);
       appState.taskPollTimer = null;

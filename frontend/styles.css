@@ -340,6 +340,13 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 /* Local Space View */
 .section-title { font-size: 14px; font-weight: 600; color: var(--foreground); margin: 22px 0 10px; }
 .section-title:first-child { margin-top: 0; }
+.section-head-row { display: flex; align-items: center; justify-content: space-between; margin: 22px 0 10px; }
+.local-img-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 12px 18px; border-bottom: 1px solid var(--default-100);
+}
+.local-img-row:last-child { border-bottom: none; }
+.local-img-row:hover { background: var(--default-50); }
 
 .storage-card {
   background: var(--bg-surface); border: 1px solid var(--default-200);

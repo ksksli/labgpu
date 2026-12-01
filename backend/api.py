@@ -62,6 +62,10 @@ class UiTaskQuery(BaseModel):
     task_id: str
 
 
+class UiLocalImageRequest(BaseModel):
+    image: str
+
+
 class LocalLeaseStore:
     """Persists borrower-side connection secrets (alias, password, ssh_config) across client restarts."""
 
@@ -491,6 +495,33 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
         count = ctx.docker_mgr.force_stop_all()
         ctx.telemetry_mgr.poll_once()
         return {"ok": True, "stopped": count}
+
+    @app.post("/api/ui/local/images/pull")
+    def ui_local_image_pull(req: UiLocalImageRequest):
+        try:
+            task_id = ctx.docker_mgr.start_prepull_image(req.image)
+            return {"task_id": task_id}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/ui/local/images/tasks/{task_id}")
+    def ui_local_image_task(task_id: str):
+        task = ctx.docker_mgr.get_task(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="Task not found")
+        return task.model_dump()
+
+    @app.post("/api/ui/local/images/tasks/{task_id}/cancel")
+    def ui_local_image_cancel(task_id: str):
+        return {"ok": ctx.docker_mgr.cancel_task(task_id)}
+
+    @app.post("/api/ui/local/images/delete")
+    def ui_local_image_delete(req: UiLocalImageRequest):
+        try:
+            ok = ctx.docker_mgr.delete_image(req.image)
+            return {"ok": ok}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/api/ui/storage")
     def ui_storage():
