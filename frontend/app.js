@@ -616,6 +616,11 @@ document.querySelectorAll('#img-mode-tabs .hero-tab').forEach(btn => {
   });
 });
 
+document.getElementById('btn-copy-logs').addEventListener('click', () => {
+  const text = document.getElementById('borrow-term').innerText.trim();
+  if (text) copyText(text, '已复制执行日志');
+});
+
 document.getElementById('borrow-cancel').addEventListener('click', async () => {
   if (appState.activeTask) {
     try {
