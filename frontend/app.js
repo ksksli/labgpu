@@ -592,7 +592,10 @@ function renderReadyImages() {
   readyEl.innerHTML = ready.length
     ? ready.map(img => `
         <div class="img-card ${appState.selectedImg === img.name ? 'selected' : ''}" data-select-img="${escapeHtml(img.name)}">
-          <span class="mono" style="font-size:12.5px;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(img.name)}</span>
+          <div style="display:flex;align-items:center;gap:9px;min-width:0;">
+            <span class="img-check">✓</span>
+            <span class="mono" style="font-size:12.5px;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(img.name)}</span>
+          </div>
           <span class="tabular" style="font-size:12px;color:var(--default-500);flex-shrink:0;">${(img.size_mb / 1024).toFixed(1)} GB</span>
         </div>
       `).join('')
