@@ -240,11 +240,19 @@ if (Test-Path $dockerExe) {{ Start-Process $dockerExe }}
 
 
 def configure_windows_firewall(http_port: int, udp_port: int, ssh_start: int, ssh_end: int) -> Dict[str, object]:
-    """Invoke elevated PowerShell to open LabGPU LAN ports in Windows Defender Firewall."""
-    ps_cmd = (
-        f"New-NetFirewallRule -DisplayName 'LabGPU HTTP' -Direction Inbound -Protocol TCP -LocalPort {http_port} -Action Allow -ErrorAction SilentlyContinue; "
-        f"New-NetFirewallRule -DisplayName 'LabGPU UDP Discovery' -Direction Inbound -Protocol UDP -LocalPort {udp_port} -Action Allow -ErrorAction SilentlyContinue; "
-        f"New-NetFirewallRule -DisplayName 'LabGPU SSH Pool' -Direction Inbound -Protocol TCP -LocalPort {ssh_start}-{ssh_end} -Action Allow -ErrorAction SilentlyContinue;"
+    """Invoke elevated PowerShell via a temp .ps1 script to cleanly set LabGPU firewall rules."""
+    ps_script = Path(tempfile.gettempdir()) / "labgpu_firewall.ps1"
+    ps_script.write_text(
+        f"""
+$ErrorActionPreference = 'SilentlyContinue'
+Remove-NetFirewallRule -DisplayName 'LabGPU HTTP'
+Remove-NetFirewallRule -DisplayName 'LabGPU UDP Discovery'
+Remove-NetFirewallRule -DisplayName 'LabGPU SSH Pool'
+New-NetFirewallRule -DisplayName 'LabGPU HTTP' -Direction Inbound -Protocol TCP -LocalPort {http_port} -Action Allow | Out-Null
+New-NetFirewallRule -DisplayName 'LabGPU UDP Discovery' -Direction Inbound -Protocol UDP -LocalPort {udp_port} -Action Allow | Out-Null
+New-NetFirewallRule -DisplayName 'LabGPU SSH Pool' -Direction Inbound -Protocol TCP -LocalPort {ssh_start}-{ssh_end} -Action Allow | Out-Null
+""",
+        encoding="utf-8",
     )
     try:
         subprocess.Popen(
@@ -252,7 +260,7 @@ def configure_windows_firewall(http_port: int, udp_port: int, ssh_start: int, ss
                 "powershell",
                 "-NoProfile",
                 "-Command",
-                f'Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command {ps_cmd}"',
+                f'Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File \\"{ps_script}\\""',
             ]
         )
         return {"ok": True, "message": f"已请求放行端口 {http_port} / {udp_port} / {ssh_start}-{ssh_end}"}

@@ -131,9 +131,11 @@ class DiscoveryManager:
             try:
                 cfg = self._config_mgr.get()
                 status = self._get_self_status()
-                # Strip backup passwords before broadcasting on LAN
+                # Strip backup passwords and keep UDP datagram compact (wrapped images only, max 20)
                 payload_dict = status.model_dump()
                 payload_dict["is_self"] = False
+                wrapped_only = [img for img in payload_dict.get("ready_images", []) if img.get("is_wrapped")]
+                payload_dict["ready_images"] = wrapped_only[:20]
                 for g in payload_dict.get("gpus", []):
                     if g.get("lease"):
                         g["lease"]["password"] = None
@@ -193,7 +195,7 @@ class DiscoveryManager:
         if cfg.shared_token:
             headers["X-LabGPU-Token"] = cfg.shared_token
 
-        with httpx.Client(timeout=2.5) as client:
+        with httpx.Client(timeout=2.5, trust_env=False) as client:
             for entry in cfg.static_peers:
                 entry = entry.strip()
                 if not entry:

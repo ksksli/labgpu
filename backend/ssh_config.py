@@ -1,4 +1,6 @@
+import hashlib
 import re
+import sys
 import threading
 from pathlib import Path
 from typing import Optional
@@ -9,11 +11,14 @@ SSH_CONFIG_PATH = Path.home() / ".ssh" / "config"
 _lock = threading.RLock()
 
 
-def sanitize_alias(node_name: str, gpu_index: int) -> str:
-    """Create a clean, SSH-safe Host alias like lab-zhang-4090-gpu0."""
+def sanitize_alias(node_name: str, gpu_index: int, host_ip: str = "") -> str:
+    """Create a clean, unique, SSH-safe Host alias like lab-4090-gpu0 or lab-node-108-gpu0."""
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", node_name.strip().lower()).strip("-")
     if not slug:
-        slug = "node"
+        if host_ip and "." in host_ip:
+            slug = f"ip-{host_ip.split('.')[-1]}"
+        else:
+            slug = f"n-{hashlib.md5(node_name.encode('utf-8')).hexdigest()[:4]}"
     return f"lab-{slug}-gpu{gpu_index}"
 
 
@@ -24,6 +29,7 @@ def _markers(alias: str):
 def build_config_block(alias: str, host_ip: str, port: int, identity_file: Optional[str] = None) -> str:
     start, end = _markers(alias)
     key_path = (identity_file or str(SSH_PRIVATE_KEY_PATH)).replace("\\", "/")
+    null_device = "NUL" if sys.platform == "win32" else "/dev/null"
     return "\n".join(
         [
             start,
@@ -34,7 +40,7 @@ def build_config_block(alias: str, host_ip: str, port: int, identity_file: Optio
             f"    IdentityFile \"{key_path}\"",
             "    IdentitiesOnly yes",
             "    StrictHostKeyChecking no",
-            "    UserKnownHostsFile /dev/null",
+            f"    UserKnownHostsFile {null_device}",
             "    ServerAliveInterval 30",
             end,
         ]

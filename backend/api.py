@@ -165,7 +165,7 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
         return {"X-LabGPU-Token": cfg.shared_token} if cfg.shared_token else {}
 
     def _finalize_borrower_lease(node_id: str, node_name: str, ip: str, lease: LeaseInfo) -> dict:
-        alias = sanitize_alias(node_name, lease.gpu_index)
+        alias = sanitize_alias(node_name, lease.gpu_index, host_ip=ip)
         lease.alias = alias
         cfg_block = upsert_ssh_host(alias, ip, lease.ssh_port, ctx.config_mgr.get_private_key_path())
         rec = {
@@ -184,6 +184,17 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
         }
         ctx.lease_store.put(node_id, lease.gpu_index, rec)
         return rec
+
+    def _sync_peer_now(ip: str, http_port: int) -> None:
+        """Immediately pull fresh NodeStatus from a peer so the UI updates without waiting for UDP."""
+        try:
+            with httpx.Client(timeout=3.0, trust_env=False) as client:
+                r = client.get(f"http://{ip}:{http_port}/api/node/status", headers=_peer_headers())
+                if r.status_code == 200:
+                    peer = NodeStatus(**r.json())
+                    ctx.discovery_mgr.upsert_peer_snapshot(peer)
+        except Exception:
+            pass
 
     # =========================================================================
     # P2P NODE API (Peer-to-Peer)
@@ -258,7 +269,7 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
             for gpu in peer.gpus:
                 if gpu.status == "ALLOCATED" and gpu.lease and gpu.lease.client_id == cfg.client_id:
                     cached = ctx.lease_store.get(peer.node_id, gpu.index) or {}
-                    alias = cached.get("alias") or sanitize_alias(peer.node_name, gpu.index)
+                    alias = cached.get("alias") or sanitize_alias(peer.node_name, gpu.index, host_ip=peer.ip)
                     ssh_block = cached.get("ssh_config_block") or build_config_block(
                         alias, peer.ip, gpu.lease.ssh_port, ctx.config_mgr.get_private_key_path()
                     )
@@ -373,10 +384,10 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
             rec = _finalize_borrower_lease(peer.node_id, peer.node_name, peer.ip, lease)
             return {"status": "running", "task_id": task_id, "lease": rec}
 
-        # Real peer HTTP request
+        # Real peer HTTP request (bypass system proxy for LAN traffic)
         url = f"http://{req.ip}:{req.http_port}/api/node/lease"
         try:
-            with httpx.Client(timeout=20.0) as client:
+            with httpx.Client(timeout=20.0, trust_env=False) as client:
                 resp = client.post(url, json=lease_payload.model_dump(), headers=_peer_headers())
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"无法连接目标节点 {req.ip}:{req.http_port}：{exc}")
@@ -388,6 +399,7 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
         data = LeaseResponse(**resp.json())
         if data.status == "running" and data.lease:
             rec = _finalize_borrower_lease(req.node_id, req.node_name, req.ip, data.lease)
+            _sync_peer_now(req.ip, req.http_port)
             return {"status": "running", "task_id": data.task_id, "lease": rec}
         return {"status": "building", "task_id": data.task_id}
 
@@ -405,7 +417,7 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
 
         url = f"http://{q.ip}:{q.http_port}/api/node/tasks/{q.task_id}"
         try:
-            with httpx.Client(timeout=8.0) as client:
+            with httpx.Client(timeout=8.0, trust_env=False) as client:
                 resp = client.get(url, headers=_peer_headers())
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"查询任务失败：{exc}")
@@ -417,6 +429,7 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
         res = task.model_dump()
         if task.stage == "done" and task.lease:
             rec = _finalize_borrower_lease(q.node_id, q.node_name, q.ip, task.lease)
+            _sync_peer_now(q.ip, q.http_port)
             res["lease"] = rec
         return res
 
@@ -429,7 +442,7 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
             return {"ok": True}
         url = f"http://{q.ip}:{q.http_port}/api/node/tasks/{q.task_id}/cancel"
         try:
-            with httpx.Client(timeout=5.0) as client:
+            with httpx.Client(timeout=5.0, trust_env=False) as client:
                 client.post(url, headers=_peer_headers())
         except Exception:
             pass
@@ -458,7 +471,7 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
         url = f"http://{req.ip}:{req.http_port}/api/node/release"
         payload = ReleaseRequest(gpu_index=req.gpu_index, client_id=cfg.client_id, force=False)
         try:
-            with httpx.Client(timeout=15.0) as client:
+            with httpx.Client(timeout=15.0, trust_env=False) as client:
                 resp = client.post(url, json=payload.model_dump(), headers=_peer_headers())
                 if resp.status_code != 200:
                     raise HTTPException(status_code=resp.status_code, detail=resp.text)
@@ -470,6 +483,7 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
         if req.alias:
             remove_ssh_host(req.alias)
         ctx.lease_store.remove(req.node_id, req.gpu_index)
+        _sync_peer_now(req.ip, req.http_port)
         return {"ok": True}
 
     @app.post("/api/ui/local/force-stop")

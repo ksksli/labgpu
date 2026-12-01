@@ -137,7 +137,7 @@ function renderActiveLeases() {
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="9" y="9" width="13" height="13" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
             </button>
             <button class="btn btn-bordered btn-sm" data-copy-agent="${escapeHtml(agentText)}">复制给 Agent</button>
-            <button class="btn btn-danger-flat btn-sm" data-release='${JSON.stringify({ node_id: l.node_id, node_name: l.node_name, ip: l.ip, http_port: l.http_port, gpu_index: l.gpu_index, alias: l.alias })}'>释放</button>
+            <button class="btn btn-danger-flat btn-sm" data-release="${escapeHtml(JSON.stringify({ node_id: l.node_id, node_name: l.node_name, ip: l.ip, http_port: l.http_port, gpu_index: l.gpu_index, alias: l.alias }))}">释放</button>
           </div>
         </div>
         <div class="lease-disclosure-bar">
@@ -312,7 +312,7 @@ function renderGpuRow(node, gpu, clientId) {
 
   if (isIdle) {
     statusHtml = `<span class="hero-chip chip-idle"><span class="chip-dot"></span>空闲</span>`;
-    actionHtml = `<button class="btn btn-solid btn-sm" data-borrow='${JSON.stringify({ nodeId: node.node_id, gpuIndex: gpu.index })}'>借用</button>`;
+    actionHtml = `<button class="btn btn-solid btn-sm" data-borrow="${escapeHtml(JSON.stringify({ nodeId: node.node_id, gpuIndex: gpu.index }))}">借用</button>`;
   } else if (gpu.status === 'ALLOCATED' && gpu.lease) {
     const dur = fmtTime(gpu.lease.started_at);
     statusHtml = isMine
@@ -320,7 +320,7 @@ function renderGpuRow(node, gpu, clientId) {
       : `<span class="status-plain tabular">${escapeHtml(gpu.lease.borrower)} · ${dur}</span>`;
     const myLease = (appState.overview.my_leases || []).find(l => l.node_id === node.node_id && l.gpu_index === gpu.index);
     actionHtml = isMine
-      ? `<button class="btn btn-danger-flat btn-sm" data-release='${JSON.stringify({ node_id: node.node_id, node_name: node.node_name, ip: node.ip, http_port: node.http_port, gpu_index: gpu.index, alias: myLease?.alias || '' })}'>释放</button>`
+      ? `<button class="btn btn-danger-flat btn-sm" data-release="${escapeHtml(JSON.stringify({ node_id: node.node_id, node_name: node.node_name, ip: node.ip, http_port: node.http_port, gpu_index: gpu.index, alias: myLease?.alias || '' }))}">释放</button>`
       : `<button class="btn btn-flat btn-sm" disabled>使用中</button>`;
   } else if (gpu.status === 'PAUSED') {
     statusHtml = `<span class="status-plain">暂停共享</span>`;

@@ -6,6 +6,7 @@ import secrets
 import shutil
 import socket
 import string
+import tarfile
 import threading
 import time
 import uuid
@@ -67,7 +68,8 @@ def wrapped_image_name(base_image: str) -> str:
     return f"{WRAPPED_PREFIX}{safe}"
 
 
-def _build_dockerfile(base_image: str, use_china_mirror: bool) -> str:
+def _build_context_tar(base_image: str, use_china_mirror: bool) -> io.BytesIO:
+    """Create an in-memory tar build context compatible with both legacy Docker builder and BuildKit."""
     mirror_cmd = ""
     if use_china_mirror:
         mirror_cmd = (
@@ -77,7 +79,7 @@ def _build_dockerfile(base_image: str, use_china_mirror: bool) -> str:
             "s|http://deb.debian.org|https://mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list || true; fi && "
         )
 
-    return f"""FROM {base_image}
+    dockerfile = f"""FROM {base_image}
 ENV DEBIAN_FRONTEND=noninteractive
 RUN {mirror_cmd}apt-get update && \\
     apt-get install -y --no-install-recommends openssh-server git tmux rsync vim htop ca-certificates && \\
@@ -87,14 +89,27 @@ RUN {mirror_cmd}apt-get update && \\
     sed -i 's/^#\\?PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config && \\
     sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config && \\
     grep -q '^cd /workspace' /root/.bashrc || echo 'cd /workspace' >> /root/.bashrc
-COPY <<'EOF' /usr/local/bin/labgpu-entrypoint.sh
-{ENTRYPOINT_SCRIPT}
-EOF
+COPY labgpu-entrypoint.sh /usr/local/bin/labgpu-entrypoint.sh
 RUN chmod +x /usr/local/bin/labgpu-entrypoint.sh
 WORKDIR /workspace
 EXPOSE 22
 ENTRYPOINT ["/usr/local/bin/labgpu-entrypoint.sh"]
 """
+    entrypoint_lf = ENTRYPOINT_SCRIPT.replace("\r\n", "\n").encode("utf-8")
+    dockerfile_lf = dockerfile.replace("\r\n", "\n").encode("utf-8")
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        df_info = tarfile.TarInfo(name="Dockerfile")
+        df_info.size = len(dockerfile_lf)
+        tar.addfile(df_info, io.BytesIO(dockerfile_lf))
+
+        ep_info = tarfile.TarInfo(name="labgpu-entrypoint.sh")
+        ep_info.size = len(entrypoint_lf)
+        ep_info.mode = 0o755
+        tar.addfile(ep_info, io.BytesIO(entrypoint_lf))
+    buf.seek(0)
+    return buf
 
 
 def _is_port_free(port: int) -> bool:
@@ -116,8 +131,11 @@ class DockerManager:
         self._lock = threading.RLock()
         self._gpu_locks: Dict[int, threading.Lock] = {}
         self._leases: Dict[int, LeaseInfo] = {}
+        self._pending_gpus: Dict[int, str] = {}
         self._tasks: Dict[str, BuildTaskState] = {}
         self._cancelled_tasks: set = set()
+        self._images_cache: List[ReadyImageInfo] = []
+        self._images_cache_ts: float = 0.0
         self._mock_images: List[ReadyImageInfo] = [
             ReadyImageInfo(name="labgpu-ssh/pytorch:2.4.1-cu121", size_mb=8601.6, is_wrapped=True),
             ReadyImageInfo(name="labgpu-ssh/pytorch:2.3.1-cu118", size_mb=8089.6, is_wrapped=True),
@@ -207,9 +225,13 @@ class DockerManager:
 
             return {k: v.model_copy(deep=True) for k, v in self._leases.items()}
 
-    def list_ready_images(self) -> List[ReadyImageInfo]:
+    def list_ready_images(self, force_refresh: bool = False) -> List[ReadyImageInfo]:
         if self._mock_mode:
             return list(self._mock_images)
+        now = time.time()
+        with self._lock:
+            if not force_refresh and self._images_cache and (now - self._images_cache_ts) < 10.0:
+                return list(self._images_cache)
         if not self.is_available() or self._client is None:
             return []
         result: List[ReadyImageInfo] = []
@@ -225,7 +247,10 @@ class DockerManager:
             logger.warning("Failed to list Docker images: %s", exc)
         # Wrapped ready images first
         result.sort(key=lambda x: (not x.is_wrapped, x.name))
-        return result
+        with self._lock:
+            self._images_cache = result
+            self._images_cache_ts = time.time()
+        return list(result)
 
     def _allocate_port(self) -> int:
         cfg = self._config_mgr.get()
@@ -254,10 +279,12 @@ class DockerManager:
             with self._lock:
                 if req.gpu_index in self._leases:
                     raise RuntimeError(f"GPU {req.gpu_index} 已被借用")
+                if req.gpu_index in self._pending_gpus:
+                    raise RuntimeError(f"GPU {req.gpu_index} 正在拉取或构建镜像，请稍后再试")
 
             task_id = f"task_{uuid.uuid4().hex[:8]}"
             target_image = wrapped_image_name(req.image)
-            ready_names = {img.name for img in self.list_ready_images()}
+            ready_names = {img.name for img in self.list_ready_images(force_refresh=True)}
 
             if req.image in ready_names and req.image.startswith(WRAPPED_PREFIX):
                 lease = self._run_container(req, req.image, task_id)
@@ -278,6 +305,7 @@ class DockerManager:
             )
             with self._lock:
                 self._tasks[task_id] = task_state
+                self._pending_gpus[req.gpu_index] = task_id
 
             t = threading.Thread(
                 target=self._async_pull_wrap_and_start,
@@ -359,12 +387,12 @@ class DockerManager:
                 self._append_task_log(task_id, "[labgpu] 任务已取消", stage="cancelled")
                 return
 
-            # Step 2: Build minimal SSH wrapper layer
+            # Step 2: Build minimal SSH wrapper layer using tar build context
             self._append_task_log(task_id, f"[build] 构建 SSH 封装镜像 {target_image} ...", stage="building_ssh", progress=60)
-            dockerfile_content = _build_dockerfile(req.image, cfg.use_china_apt_mirror)
-            fileobj = io.BytesIO(dockerfile_content.encode("utf-8"))
+            context_tar = _build_context_tar(req.image, cfg.use_china_apt_mirror)
             for chunk in self._client.api.build(
-                fileobj=fileobj,
+                fileobj=context_tar,
+                custom_context=True,
                 tag=target_image,
                 rm=True,
                 decode=True,
@@ -378,6 +406,10 @@ class DockerManager:
                         self._append_task_log(task_id, line)
                 elif "error" in chunk:
                     raise RuntimeError(chunk["error"])
+
+            # Invalidate image cache so new wrapped image appears immediately
+            with self._lock:
+                self._images_cache_ts = 0.0
 
             # Step 3: Start container
             self._append_task_log(task_id, "[docker] 启动单卡 GPU 容器 ...", stage="starting", progress=90)
@@ -396,6 +428,10 @@ class DockerManager:
                     task.stage = "failed"
                     task.error = str(exc)
                     task.logs.append(f"[error] {exc}")
+        finally:
+            with self._lock:
+                if self._pending_gpus.get(req.gpu_index) == task_id:
+                    self._pending_gpus.pop(req.gpu_index, None)
 
     def _run_container(self, req: LeaseRequest, image_name: str, task_id: str) -> LeaseInfo:
         cfg = self._config_mgr.get()
