@@ -1,9 +1,4 @@
-const PRESETS = [
-  'pytorch/pytorch:2.7.1-cuda12.8-cudnn9-devel',
-  'pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel',
-  'pytorch/pytorch:2.3.1-cuda11.8-cudnn8-devel',
-  'vllm/vllm-openai:latest'
-];
+const DEFAULT_PULL_IMAGE = 'pytorch/pytorch:2.7.1-cuda12.8-cudnn9-devel';
 
 const appState = {
   overview: null,
@@ -607,19 +602,6 @@ function renderReadyImages() {
     card.addEventListener('click', () => {
       appState.selectedImg = card.dataset.selectImg;
       renderReadyImages();
-    });
-  });
-
-  const presetEl = document.getElementById('preset-img-list');
-  presetEl.innerHTML = PRESETS.map(name => `
-    <div class="img-card" data-preset="${escapeHtml(name)}">
-      <span class="mono" style="font-size:12px;">${escapeHtml(name)}</span>
-    </div>
-  `).join('');
-  presetEl.querySelectorAll('[data-preset]').forEach(card => {
-    card.addEventListener('click', () => {
-      document.getElementById('pull-img-input').value = card.dataset.preset;
-      showToast('已填入预置镜像名');
     });
   });
 }
