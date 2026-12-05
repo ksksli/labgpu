@@ -230,7 +230,7 @@ if (Test-Path $dockerExe) {{ Start-Process $dockerExe }}
                 "powershell",
                 "-NoProfile",
                 "-Command",
-                f'Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File \\"{ps_script}\\""',
+                f"Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','\"{str(ps_script).replace(chr(39), chr(39)*2)}\"')",
             ]
         )
         return {
@@ -240,7 +240,7 @@ if (Test-Path $dockerExe) {{ Start-Process $dockerExe }}
 
 
 def configure_windows_firewall(http_port: int, udp_port: int, ssh_start: int, ssh_end: int) -> Dict[str, object]:
-    """Invoke elevated PowerShell via a temp .ps1 script to cleanly set LabGPU firewall rules."""
+    """Invoke elevated PowerShell via a temp .ps1 script to cleanly set LabGPU firewall rules and verify."""
     ps_script = Path(tempfile.gettempdir()) / "labgpu_firewall.ps1"
     ps_script.write_text(
         f"""
@@ -248,21 +248,49 @@ $ErrorActionPreference = 'SilentlyContinue'
 Remove-NetFirewallRule -DisplayName 'LabGPU HTTP'
 Remove-NetFirewallRule -DisplayName 'LabGPU UDP Discovery'
 Remove-NetFirewallRule -DisplayName 'LabGPU SSH Pool'
-New-NetFirewallRule -DisplayName 'LabGPU HTTP' -Direction Inbound -Protocol TCP -LocalPort {http_port} -Action Allow | Out-Null
-New-NetFirewallRule -DisplayName 'LabGPU UDP Discovery' -Direction Inbound -Protocol UDP -LocalPort {udp_port} -Action Allow | Out-Null
-New-NetFirewallRule -DisplayName 'LabGPU SSH Pool' -Direction Inbound -Protocol TCP -LocalPort {ssh_start}-{ssh_end} -Action Allow | Out-Null
+$ErrorActionPreference = 'Stop'
+New-NetFirewallRule -DisplayName 'LabGPU HTTP' -Direction Inbound -Protocol TCP -LocalPort {http_port} -Profile Any -Action Allow | Out-Null
+New-NetFirewallRule -DisplayName 'LabGPU UDP Discovery' -Direction Inbound -Protocol UDP -LocalPort {udp_port} -Profile Any -Action Allow | Out-Null
+New-NetFirewallRule -DisplayName 'LabGPU SSH Pool' -Direction Inbound -Protocol TCP -LocalPort {ssh_start}-{ssh_end} -Profile Any -Action Allow | Out-Null
 """,
-        encoding="utf-8",
+        encoding="utf-8-sig",
+    )
+    escaped_path = str(ps_script).replace("'", "''")
+    launch_cmd = (
+        "Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait "
+        f"-ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File','\"{escaped_path}\"')"
     )
     try:
-        subprocess.Popen(
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", launch_cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+        )
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip()
+            return {"ok": False, "message": f"防火墙配置未完成（可能取消了管理员授权）：{err[:160]}"}
+
+        verify = subprocess.run(
             [
                 "powershell",
                 "-NoProfile",
                 "-Command",
-                f'Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File \\"{ps_script}\\""',
-            ]
+                "(Get-NetFirewallRule | Where-Object { $_.DisplayName -in @('LabGPU HTTP','LabGPU UDP Discovery','LabGPU SSH Pool') -and $_.Enabled -eq 'True' }).Count",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
         )
-        return {"ok": True, "message": f"已请求放行端口 {http_port} / {udp_port} / {ssh_start}-{ssh_end}"}
+        count_str = (verify.stdout or "").strip()
+        if count_str.isdigit() and int(count_str) >= 3:
+            return {"ok": True, "message": f"已成功放行端口 {http_port} / {udp_port} / {ssh_start}-{ssh_end}"}
+        return {"ok": False, "message": "已执行脚本但未检测到全部 3 条防火墙规则，请用管理员权限手动检查"}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "message": "等待管理员 UAC 授权超时，请留意任务栏弹窗"}
     except Exception as exc:
         return {"ok": False, "message": f"无法拉起防火墙配置：{exc}"}

@@ -1,4 +1,5 @@
 import getpass
+import ipaddress
 import json
 import os
 import platform
@@ -31,13 +32,24 @@ VIRTUAL_NIC_KEYWORDS = (
     "tailscale",
     "zerotier",
     "clash",
+    "flclash",
     "wintun",
+    "utun",
     "tun",
     "tap",
     "meta",
     "mihomo",
     "sing-box",
     "wireguard",
+    "openvpn",
+    "vpn",
+    "radmin",
+    "hamachi",
+    "sangfor",
+    "easyconnect",
+    "nekoray",
+    "v2ray",
+    "shadowsocks",
 )
 
 
@@ -89,6 +101,58 @@ def list_network_interfaces() -> List[NetworkInterfaceInfo]:
             )
         )
     return interfaces
+
+
+def get_subnet_broadcast_addresses(bind_ip: str = "") -> List[str]:
+    """Compute directed subnet broadcast address(es) for bind_ip plus 255.255.255.255."""
+    targets: List[str] = []
+    stats = psutil.net_if_stats()
+    all_physical_bcasts: List[str] = []
+
+    for name, addrs in psutil.net_if_addrs().items():
+        if name in stats and not stats[name].isup:
+            continue
+        is_virtual = any(kw in name.lower() for kw in VIRTUAL_NIC_KEYWORDS)
+        for addr in addrs:
+            if addr.family != socket.AF_INET:
+                continue
+            ip = addr.address
+            if not ip or ip.startswith("127.") or ip.startswith("169.254."):
+                continue
+            bcast = None
+            if getattr(addr, "netmask", None):
+                try:
+                    iface = ipaddress.IPv4Interface(f"{ip}/{addr.netmask}")
+                    bcast_str = str(iface.network.broadcast_address)
+                    if bcast_str != ip:
+                        bcast = bcast_str
+                except ValueError:
+                    pass
+            if not bcast and getattr(addr, "broadcast", None):
+                bcast = addr.broadcast
+
+            if bind_ip and ip == bind_ip and bcast:
+                if bcast not in targets:
+                    targets.append(bcast)
+            elif not is_virtual and bcast:
+                if bcast not in all_physical_bcasts:
+                    all_physical_bcasts.append(bcast)
+
+    if not targets:
+        targets.extend(all_physical_bcasts)
+    if "255.255.255.255" not in targets:
+        targets.append("255.255.255.255")
+    return targets
+
+
+def resolve_active_bind_ip(configured_ip: str) -> Tuple[str, bool]:
+    """Return (active_ip, changed). Falls back to best active NIC if configured_ip disappeared."""
+    nics = list_network_interfaces()
+    valid_ips = {n.ip for n in nics}
+    if configured_ip and configured_ip != "127.0.0.1" and configured_ip in valid_ips:
+        return configured_ip, False
+    best_ip = nics[0].ip if nics else "127.0.0.1"
+    return best_ip, (best_ip != configured_ip)
 
 
 def detect_docker_vhdx_path() -> str:

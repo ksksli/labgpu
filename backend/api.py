@@ -307,6 +307,7 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
     @app.post("/api/ui/refresh")
     def ui_refresh():
         ctx.telemetry_mgr.poll_once()
+        ctx.discovery_mgr.trigger_broadcast_now()
         ctx.discovery_mgr.poll_static_peers_once()
         return {"ok": True}
 
@@ -552,6 +553,7 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
     def ui_update_config(patch: dict):
         updated = ctx.config_mgr.update(patch)
         ctx.telemetry_mgr.poll_once()
+        ctx.discovery_mgr.trigger_broadcast_now()
         if "static_peers" in patch:
             import threading
             threading.Thread(target=ctx.discovery_mgr.poll_static_peers_once, daemon=True).start()
