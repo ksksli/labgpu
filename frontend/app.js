@@ -109,6 +109,10 @@ function syncNavbarShare() {
 // --- Render Pinned Active Leases ---
 function renderActiveLeases() {
   const slot = document.getElementById('active-leases-slot');
+  const sel = window.getSelection && window.getSelection();
+  if (sel && !sel.isCollapsed && sel.anchorNode && slot.contains(sel.anchorNode)) {
+    return;
+  }
   const leases = appState.overview?.my_leases || [];
   if (!leases.length) {
     slot.innerHTML = '';
@@ -532,7 +536,7 @@ function openBorrow(nodeId, gpuIndex) {
   appState.drawerMode = 'borrow';
   appState.borrowTarget = { node, gpu };
   appState.activeTask = null;
-  const ready = node.ready_images || [];
+  const ready = (node.ready_images || []).filter(i => i.is_wrapped);
   appState.imgMode = ready.length ? 'ready' : 'pull';
   appState.selectedImg = ready[0]?.name || '';
 
@@ -587,7 +591,7 @@ function syncImgModeTabs() {
 }
 
 function renderReadyImages() {
-  const ready = appState.borrowTarget?.node.ready_images || [];
+  const ready = (appState.borrowTarget?.node.ready_images || []).filter(i => i.is_wrapped);
   const readyEl = document.getElementById('ready-img-list');
   readyEl.innerHTML = ready.length
     ? ready.map(img => `
@@ -880,17 +884,25 @@ function renderPeerTags() {
   });
 }
 
-document.getElementById('btn-add-peer').addEventListener('click', () => {
+function normalizePeerEntry(raw) {
+  let v = String(raw || '').trim().replace(/^https?:\/\//i, '').split('/')[0].trim();
+  if (!v) return '';
+  const defaultPort = appState.configData?.config?.http_port || 8765;
+  return v.includes(':') ? v : `${v}:${defaultPort}`;
+}
+
+function addPendingPeerFromInput() {
   const inp = document.getElementById('peer-input');
-  const v = inp.value.trim();
-  if (!v) return;
-  const formatted = v.includes(':') ? v : `${v}:8765`;
+  const formatted = normalizePeerEntry(inp.value);
+  if (!formatted) return;
   if (!appState.staticPeersDraft.includes(formatted)) {
     appState.staticPeersDraft.push(formatted);
     renderPeerTags();
   }
   inp.value = '';
-});
+}
+
+document.getElementById('btn-add-peer').addEventListener('click', addPendingPeerFromInput);
 
 document.getElementById('btn-copy-pubkey').addEventListener('click', () => {
   if (appState.configData?.public_key) {
@@ -918,6 +930,7 @@ document.getElementById('btn-firewall').addEventListener('click', async () => {
 });
 
 document.getElementById('settings-save').addEventListener('click', async () => {
+  addPendingPeerFromInput();
   const patch = {
     node_name: document.getElementById('cfg-node-name').value.trim(),
     borrower_name: document.getElementById('cfg-user').value.trim(),

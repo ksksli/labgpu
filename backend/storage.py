@@ -92,7 +92,10 @@ class StorageManager:
         if self._docker_mgr.is_available() and self._docker_mgr._client is not None:
             try:
                 df = self._docker_mgr._client.df()
-                img_bytes = sum((i.get("Size") or 0) for i in (df.get("Images") or []))
+                layers_size = df.get("LayersSize")
+                img_bytes = layers_size if isinstance(layers_size, (int, float)) and layers_size > 0 else sum(
+                    (i.get("Size") or 0) for i in (df.get("Images") or [])
+                )
                 cache_bytes = sum(
                     (b.get("Size") or 0)
                     for b in (df.get("BuildCache") or [])
@@ -196,10 +199,11 @@ class StorageManager:
             raise RuntimeError(f"未找到虚拟盘文件：{vhdx_path}")
 
         diskpart_txt = Path(tempfile.gettempdir()) / "labgpu_compact.txt"
+        diskpart_encoding = "mbcs" if os.name == "nt" else "utf-8"
         diskpart_txt.write_text(
             f'select vdisk file="{vhdx_path}"\nattach vdisk readonly\ncompact vdisk\ndetach vdisk\nexit\n',
-            encoding="ascii",
-            errors="ignore",
+            encoding=diskpart_encoding,
+            errors="replace",
         )
 
         ps_script = Path(tempfile.gettempdir()) / "labgpu_compact.ps1"
@@ -207,7 +211,7 @@ class StorageManager:
             f"""
 $ErrorActionPreference = 'Continue'
 Write-Host '[LabGPU] Stopping Docker Desktop...'
-Stop-Process -Name 'Docker Desktop' -Force -ErrorAction SilentlyContinue
+Stop-Process -Name 'Docker Desktop','com.docker.backend','com.docker.build' -Force -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2
 Write-Host '[LabGPU] Shutting down WSL2...'
 wsl --shutdown
@@ -222,7 +226,7 @@ Write-Host '[LabGPU] Done. Restarting Docker Desktop if installed...'
 $dockerExe = "$env:ProgramFiles\\Docker\\Docker\\Docker Desktop.exe"
 if (Test-Path $dockerExe) {{ Start-Process $dockerExe }}
 """,
-            encoding="utf-8",
+            encoding="utf-8-sig",
         )
 
         subprocess.Popen(

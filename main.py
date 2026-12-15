@@ -294,7 +294,14 @@ def main():
 
     t = threading.Thread(target=server.run, name="fastapi-server", daemon=True)
     t.start()
-    time.sleep(0.5)
+    import socket
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                break
+        except OSError:
+            time.sleep(0.1)
 
     shell = DesktopShell(ctx, port)
     shell.run_desktop()

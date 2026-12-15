@@ -110,6 +110,7 @@ class LabGpuAppContext:
             get_active_leases=self.docker_mgr.get_active_leases,
             mock_mode=mock_mode,
         )
+        self.docker_mgr.set_telemetry_provider(self.telemetry_mgr.get_gpus)
         self.storage_mgr = StorageManager(self.config_mgr, self.docker_mgr, mock_mode=mock_mode)
         self.discovery_mgr = DiscoveryManager(
             self.config_mgr,
@@ -196,6 +197,8 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
                 r = client.get(f"http://{ip}:{http_port}/api/node/status", headers=_peer_headers())
                 if r.status_code == 200:
                     peer = NodeStatus(**r.json())
+                    if ip and ip not in ("127.0.0.1", "localhost"):
+                        peer.ip = ip
                     ctx.discovery_mgr.upsert_peer_snapshot(peer)
         except Exception:
             pass
@@ -272,7 +275,10 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
                 continue
             for gpu in peer.gpus:
                 if gpu.status == "ALLOCATED" and gpu.lease and gpu.lease.client_id == cfg.client_id:
-                    cached = ctx.lease_store.get(peer.node_id, gpu.index) or {}
+                    cached = ctx.lease_store.get(peer.node_id, gpu.index)
+                    if not cached or cached.get("container_id") != gpu.lease.container_id or cached.get("ssh_port") != gpu.lease.ssh_port:
+                        # Auto-heal ~/.ssh/config if user closed the drawer during async build or restarted client
+                        cached = _finalize_borrower_lease(peer.node_id, peer.node_name, peer.ip, gpu.lease)
                     alias = cached.get("alias") or sanitize_alias(peer.node_name, gpu.index, host_ip=peer.ip)
                     ssh_block = cached.get("ssh_config_block") or build_config_block(
                         alias, peer.ip, gpu.lease.ssh_port, ctx.config_mgr.get_private_key_path()
@@ -309,6 +315,7 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
         ctx.telemetry_mgr.poll_once()
         ctx.discovery_mgr.trigger_broadcast_now()
         ctx.discovery_mgr.poll_static_peers_once()
+        ctx.discovery_mgr.trigger_lan_scan_now()
         return {"ok": True}
 
     @app.post("/api/ui/borrow")

@@ -38,7 +38,7 @@ WRAPPED_PREFIX = "labgpu-ssh/"
 
 ENTRYPOINT_SCRIPT = r"""#!/bin/bash
 set -e
-mkdir -p /root/.ssh /var/run/sshd /workspace /workspace/.cache/torch /workspace/.cache/huggingface /workspace/.cache/pip /workspace/.tmp
+mkdir -p /root/.ssh /var/run/sshd /workspace /workspace/.cache/torch /workspace/.cache/huggingface /workspace/.cache/pip /workspace/.tmp /etc/profile.d
 chmod 700 /root/.ssh
 if [ -n "$LABGPU_SSH_PUBKEY" ]; then
   printf '%s\n' "$LABGPU_SSH_PUBKEY" > /root/.ssh/authorized_keys
@@ -47,6 +47,18 @@ fi
 if [ -n "$LABGPU_ROOT_PASSWORD" ]; then
   echo "root:$LABGPU_ROOT_PASSWORD" | chpasswd
 fi
+# Persist container env (PATH/conda, CUDA, cache redirects) for both login and non-interactive SSH sessions
+: > /etc/profile.d/labgpu-env.sh
+: > /etc/environment
+while IFS='=' read -r -d '' k v; do
+  case "$k" in
+    LABGPU_SSH_PUBKEY|LABGPU_ROOT_PASSWORD|HOSTNAME|PWD|OLDPWD|SHLVL|_|HOME) continue ;;
+  esac
+  printf '%s=%s\n' "$k" "$v" >> /etc/environment
+  printf 'export %s=%q\n' "$k" "$v" >> /etc/profile.d/labgpu-env.sh
+done < /proc/1/environ
+chmod 644 /etc/environment /etc/profile.d/labgpu-env.sh
+grep -q 'labgpu-env.sh' /root/.bashrc 2>/dev/null || echo '[ -f /etc/profile.d/labgpu-env.sh ] && source /etc/profile.d/labgpu-env.sh' >> /root/.bashrc
 exec /usr/sbin/sshd -D
 """
 
@@ -73,10 +85,12 @@ def _build_context_tar(base_image: str, use_china_mirror: bool) -> io.BytesIO:
     mirror_cmd = ""
     if use_china_mirror:
         mirror_cmd = (
-            "if [ -f /etc/apt/sources.list ]; then "
-            "sed -i 's|http://archive.ubuntu.com|https://mirrors.tuna.tsinghua.edu.cn|g; "
-            "s|http://security.ubuntu.com|https://mirrors.tuna.tsinghua.edu.cn|g; "
-            "s|http://deb.debian.org|https://mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list || true; fi && "
+            "for f in /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list.d/debian.sources; do "
+            "if [ -f \"$f\" ]; then "
+            "sed -i 's|https\\?://archive.ubuntu.com|http://mirrors.tuna.tsinghua.edu.cn|g; "
+            "s|https\\?://security.ubuntu.com|http://mirrors.tuna.tsinghua.edu.cn|g; "
+            "s|https\\?://deb.debian.org|http://mirrors.tuna.tsinghua.edu.cn|g' \"$f\" || true; "
+            "fi; done && "
         )
 
     dockerfile = f"""FROM {base_image}
@@ -136,6 +150,8 @@ class DockerManager:
         self._cancelled_tasks: set = set()
         self._images_cache: List[ReadyImageInfo] = []
         self._images_cache_ts: float = 0.0
+        self._last_docker_warn_ts: float = 0.0
+        self._get_gpus_cb = None
         self._mock_images: List[ReadyImageInfo] = [
             ReadyImageInfo(name="labgpu-ssh/pytorch:2.4.1-cu121", size_mb=8601.6, is_wrapped=True),
             ReadyImageInfo(name="labgpu-ssh/pytorch:2.3.1-cu118", size_mb=8089.6, is_wrapped=True),
@@ -144,6 +160,9 @@ class DockerManager:
         if not self._mock_mode:
             self._connect_docker()
             self.cleanup_orphans_on_startup()
+
+    def set_telemetry_provider(self, get_gpus_cb) -> None:
+        self._get_gpus_cb = get_gpus_cb
 
     def _connect_docker(self) -> bool:
         if not _HAS_DOCKER_SDK:
@@ -155,7 +174,10 @@ class DockerManager:
             logger.info("Connected to Docker Desktop.")
             return True
         except Exception as exc:
-            logger.warning("Docker Desktop unavailable: %s", exc)
+            now = time.time()
+            if now - self._last_docker_warn_ts >= 60.0:
+                self._last_docker_warn_ts = now
+                logger.warning("Docker Desktop unavailable: %s", exc)
             self._client = None
             return False
 
@@ -276,6 +298,18 @@ class DockerManager:
             raise RuntimeError(f"GPU {req.gpu_index} 正在处理其他借用请求，请稍后再试")
 
         try:
+            if self._get_gpus_cb is not None:
+                gpus = self._get_gpus_cb()
+                target_gpu = next((g for g in gpus if g.index == req.gpu_index), None)
+                if target_gpu is None:
+                    raise RuntimeError(f"GPU {req.gpu_index} 不存在")
+                if target_gpu.status == "HOST_BUSY":
+                    raise RuntimeError(
+                        f"GPU {req.gpu_index} 当前正被机主自用（显存占用 {target_gpu.used_vram_mb} MB），暂不可借用"
+                    )
+                if target_gpu.status == "PAUSED":
+                    raise RuntimeError("该节点当前已暂停对外共享")
+
             with self._lock:
                 if req.gpu_index in self._leases:
                     raise RuntimeError(f"GPU {req.gpu_index} 已被借用")
@@ -410,6 +444,10 @@ class DockerManager:
             # Invalidate image cache so new wrapped image appears immediately
             with self._lock:
                 self._images_cache_ts = 0.0
+
+            if task_id in self._cancelled_tasks:
+                self._append_task_log(task_id, "[labgpu] 任务已取消", stage="cancelled")
+                return
 
             # Step 3: Start container
             self._append_task_log(task_id, "[docker] 启动单卡 GPU 容器 ...", stage="starting", progress=90)

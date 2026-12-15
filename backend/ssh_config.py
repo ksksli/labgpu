@@ -12,13 +12,16 @@ _lock = threading.RLock()
 
 
 def sanitize_alias(node_name: str, gpu_index: int, host_ip: str = "") -> str:
-    """Create a clean, unique, SSH-safe Host alias like lab-4090-gpu0 or lab-node-108-gpu0."""
+    """Create a clean, unique, SSH-safe Host alias like lab-4090-134-gpu0 or lab-ip-134-gpu0."""
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", node_name.strip().lower()).strip("-")
+    ip_suffix = host_ip.split(".")[-1] if (host_ip and "." in host_ip) else ""
     if not slug:
-        if host_ip and "." in host_ip:
-            slug = f"ip-{host_ip.split('.')[-1]}"
+        if ip_suffix:
+            slug = f"ip-{ip_suffix}"
         else:
             slug = f"n-{hashlib.md5(node_name.encode('utf-8')).hexdigest()[:4]}"
+    elif ip_suffix and not slug.endswith(f"-{ip_suffix}"):
+        slug = f"{slug}-{ip_suffix}"
     return f"lab-{slug}-gpu{gpu_index}"
 
 

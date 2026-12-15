@@ -80,12 +80,22 @@ def list_network_interfaces() -> List[NetworkInterfaceInfo]:
             ip = addr.address
             if ip.startswith("127.") or ip.startswith("169.254."):
                 continue
+            ip_is_virtual = is_virtual
+            try:
+                ip_obj = ipaddress.IPv4Address(ip)
+                if (
+                    ip_obj in ipaddress.IPv4Network("198.18.0.0/15")
+                    or ip_obj in ipaddress.IPv4Network("100.64.0.0/10")
+                ):
+                    ip_is_virtual = True
+            except ValueError:
+                pass
             interfaces.append(
                 NetworkInterfaceInfo(
                     name=name,
                     ip=ip,
                     is_default=(ip == default_ip),
-                    is_virtual=is_virtual,
+                    is_virtual=ip_is_virtual,
                 )
             )
 
@@ -199,9 +209,7 @@ def detect_docker_vhdx_path() -> str:
                         except OSError:
                             continue
                         if str(dist).lower() in ("docker-desktop-data", "docker-desktop"):
-                            clean = str(base_path).lstrip("\\?\\")
-                            if clean.startswith("?\\"):
-                                clean = clean[2:]
+                            clean = str(base_path).removeprefix("\\\\?\\")
                             bp = Path(clean)
                             candidates.extend([bp / "ext4.vhdx", bp / "docker_data.vhdx"])
         except Exception:
@@ -245,6 +253,17 @@ def ensure_ssh_keypair() -> Tuple[Path, Path, str]:
             os.chmod(SSH_PRIVATE_KEY_PATH, 0o600)
         except OSError:
             pass
+        if os.name == "nt":
+            try:
+                import subprocess
+                user = getpass.getuser()
+                subprocess.run(
+                    ["icacls", str(SSH_PRIVATE_KEY_PATH), "/inheritance:r", "/grant:r", f"{user}:(R)"],
+                    capture_output=True,
+                    timeout=5,
+                )
+            except Exception:
+                pass
 
     pub_text = SSH_PUBLIC_KEY_PATH.read_text(encoding="utf-8").strip()
     return SSH_PRIVATE_KEY_PATH, SSH_PUBLIC_KEY_PATH, pub_text

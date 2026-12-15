@@ -1,9 +1,11 @@
+import ipaddress
 import json
 import logging
 import socket
 import threading
 import time
-from typing import Callable, Dict, List, Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Callable, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -16,6 +18,8 @@ BROADCAST_INTERVAL_SEC = 4.0
 OFFLINE_TIMEOUT_SEC = 25.0
 UDP_SAFE_PAYLOAD_BYTES = 1200
 HTTP_SYNC_COOLDOWN_SEC = 30.0
+LAN_SCAN_INTERVAL_SEC = 30.0
+LAN_SCAN_TCP_TIMEOUT_SEC = 0.35
 
 
 class DiscoveryManager:
@@ -39,6 +43,8 @@ class DiscoveryManager:
         self._peers: Dict[str, NodeStatus] = {}
         self._stop_event = threading.Event()
         self._broadcast_wakeup = threading.Event()
+        self._lan_scan_wakeup = threading.Event()
+        self._lan_scan_lock = threading.Lock()
         self._last_http_sync: Dict[str, float] = {}
         self._last_warn_ts: Dict[str, float] = {}
         self._threads: List[threading.Thread] = []
@@ -122,6 +128,7 @@ class DiscoveryManager:
             ("udp-broadcast", self._broadcast_loop),
             ("udp-listener", self._listen_loop),
             ("static-peers-poll", self._static_peers_loop),
+            ("lan-subnet-scan", self._lan_scan_loop),
         ]
         for name, fn in targets:
             t = threading.Thread(target=fn, name=name, daemon=True)
@@ -131,10 +138,15 @@ class DiscoveryManager:
     def stop(self) -> None:
         self._stop_event.set()
         self._broadcast_wakeup.set()
+        self._lan_scan_wakeup.set()
 
     def trigger_broadcast_now(self) -> None:
         """Wake the UDP broadcast loop immediately (e.g. after changing NIC or refreshing)."""
         self._broadcast_wakeup.set()
+
+    def trigger_lan_scan_now(self) -> None:
+        """Wake the /24 LAN TCP scan loop immediately (e.g. when clicking Refresh)."""
+        self._lan_scan_wakeup.set()
 
     def _warn_throttled(self, key: str, msg: str, *args, interval: float = 60.0) -> None:
         now = time.time()
@@ -240,90 +252,185 @@ class DiscoveryManager:
             self._broadcast_wakeup.wait(BROADCAST_INTERVAL_SEC)
 
     def _listen_loop(self) -> None:
-        cfg = self._config_mgr.get()
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind(("", cfg.udp_port))
-            sock.settimeout(1.5)
-        except OSError as exc:
-            logger.warning("Could not bind UDP discovery port %d: %s", cfg.udp_port, exc)
-            sock.close()
-            return
-
         while not self._stop_event.is_set():
+            cfg = self._config_mgr.get()
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
-                data, addr = sock.recvfrom(65535)
-                payload = json.loads(data.decode("utf-8"))
-                peer = NodeStatus(**payload)
-                self_cfg = self._config_mgr.get()
-                if peer.node_id == self_cfg.client_id:
-                    continue
-                src_ip = addr[0] if addr else ""
-                if src_ip and not src_ip.startswith("127."):
-                    # Prefer the actual reachable LAN packet source IP over self-reported IP
-                    peer.ip = src_ip
-                elif not peer.ip or peer.ip == "127.0.0.1":
-                    peer.ip = src_ip
-                peer.is_self = False
-                peer.online = True
-                peer.last_seen = time.time()
-                peer.discovery_source = "udp"
-                need_http_sync = False
-                with self._lock:
-                    prev = self._peers.get(peer.node_id)
-                    if prev is None:
-                        need_http_sync = True
-                    elif not peer.ready_images and prev.ready_images:
-                        # Keep cached full image list when beacon was compacted
-                        peer.ready_images = prev.ready_images
-                        need_http_sync = True
-                    self._peers[peer.node_id] = peer
-                if need_http_sync and peer.ip and not peer.ip.startswith("127."):
-                    self._sync_peer_http_async(peer.ip, peer.http_port, peer.node_id)
-            except socket.timeout:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("", cfg.udp_port))
+                sock.settimeout(1.5)
+            except OSError as exc:
+                self._warn_throttled("udp-bind", "Could not bind UDP discovery port %d: %s", cfg.udp_port, exc)
+                sock.close()
+                self._stop_event.wait(10.0)
                 continue
-            except Exception as exc:
-                logger.debug("UDP receive parse error: %s", exc)
-        sock.close()
 
-    def poll_static_peers_once(self) -> None:
-        cfg = self._config_mgr.get()
-        if not cfg.static_peers:
-            return
-        headers = {}
-        if cfg.shared_token:
-            headers["X-LabGPU-Token"] = cfg.shared_token
-
-        with httpx.Client(timeout=2.5, trust_env=False) as client:
-            for entry in cfg.static_peers:
-                entry = entry.strip()
-                if not entry:
-                    continue
-                if ":" in entry:
-                    target_host, _port = entry.rsplit(":", 1)
-                    target = entry
-                else:
-                    target_host = entry
-                    target = f"{entry}:{cfg.http_port}"
-                url = f"http://{target}/api/node/status"
-                try:
-                    resp = client.get(url, headers=headers)
-                    if resp.status_code == 200:
-                        peer = NodeStatus(**resp.json())
-                        if peer.node_id == cfg.client_id:
+            try:
+                while not self._stop_event.is_set():
+                    try:
+                        data, addr = sock.recvfrom(65535)
+                        payload = json.loads(data.decode("utf-8"))
+                        peer = NodeStatus(**payload)
+                        self_cfg = self._config_mgr.get()
+                        if peer.node_id == self_cfg.client_id:
                             continue
-                        if target_host and target_host not in ("127.0.0.1", "localhost"):
-                            # Preserve the reachable static target IP even if peer misconfigured bind_ip
-                            peer.ip = target_host
+                        src_ip = addr[0] if addr else ""
+                        if src_ip and not src_ip.startswith("127."):
+                            # Prefer the actual reachable LAN packet source IP over self-reported IP
+                            peer.ip = src_ip
+                        elif not peer.ip or peer.ip == "127.0.0.1":
+                            peer.ip = src_ip
                         peer.is_self = False
                         peer.online = True
                         peer.last_seen = time.time()
-                        peer.discovery_source = "static"
+                        peer.discovery_source = "udp"
+                        need_http_sync = False
                         with self._lock:
+                            prev = self._peers.get(peer.node_id)
+                            if prev is None:
+                                need_http_sync = True
+                            elif not peer.ready_images and prev.ready_images:
+                                # Keep cached full image list when beacon was compacted
+                                peer.ready_images = prev.ready_images
+                                need_http_sync = True
                             self._peers[peer.node_id] = peer
-                except Exception as exc:
-                    logger.debug("Static peer poll failed (%s): %s", target, exc)
+                        if need_http_sync and peer.ip and not peer.ip.startswith("127."):
+                            self._sync_peer_http_async(peer.ip, peer.http_port, peer.node_id)
+                    except socket.timeout:
+                        continue
+                    except Exception as exc:
+                        logger.debug("UDP receive parse error: %s", exc)
+            finally:
+                sock.close()
+
+    def _normalize_peer_target(self, entry: str, default_port: int) -> Optional[Tuple[str, str]]:
+        cleaned = entry.strip()
+        if not cleaned:
+            return None
+        for prefix in ("http://", "https://"):
+            if cleaned.lower().startswith(prefix):
+                cleaned = cleaned[len(prefix):]
+        cleaned = cleaned.split("/", 1)[0].strip()
+        if not cleaned:
+            return None
+        if ":" in cleaned:
+            target_host, port_str = cleaned.rsplit(":", 1)
+            target = f"{target_host}:{port_str}" if port_str.isdigit() else f"{target_host}:{default_port}"
+        else:
+            target_host = cleaned
+            target = f"{cleaned}:{default_port}"
+        return target_host, target
+
+    def _fetch_http_peer(self, target_host: str, target: str, source: str) -> None:
+        cfg = self._config_mgr.get()
+        headers = {"X-LabGPU-Token": cfg.shared_token} if cfg.shared_token else {}
+        url = f"http://{target}/api/node/status"
+        try:
+            with httpx.Client(timeout=2.0, trust_env=False) as client:
+                resp = client.get(url, headers=headers)
+                if resp.status_code == 200:
+                    peer = NodeStatus(**resp.json())
+                    if peer.node_id == cfg.client_id:
+                        return
+                    if target_host and target_host not in ("127.0.0.1", "localhost"):
+                        # Preserve the reachable target IP even if peer misconfigured bind_ip
+                        peer.ip = target_host
+                    peer.is_self = False
+                    peer.online = True
+                    peer.last_seen = time.time()
+                    peer.discovery_source = source
+                    with self._lock:
+                        self._peers[peer.node_id] = peer
+        except Exception as exc:
+            logger.debug("Peer HTTP poll failed (%s): %s", target, exc)
+
+    def poll_static_peers_once(self) -> None:
+        cfg = self._config_mgr.get()
+        jobs: List[Tuple[str, str, str]] = []
+        seen_targets = set()
+
+        for entry in cfg.static_peers:
+            parsed = self._normalize_peer_target(entry, cfg.http_port)
+            if parsed and parsed[1] not in seen_targets:
+                seen_targets.add(parsed[1])
+                jobs.append((parsed[0], parsed[1], "static"))
+
+        # Keep LAN-scanned peers refreshed every 4s so they don't hit OFFLINE_TIMEOUT_SEC
+        with self._lock:
+            for peer in self._peers.values():
+                if peer.discovery_source == "lan_scan" and peer.ip and not peer.ip.startswith("127."):
+                    t = f"{peer.ip}:{peer.http_port}"
+                    if t not in seen_targets:
+                        seen_targets.add(t)
+                        jobs.append((peer.ip, t, "lan_scan"))
+
+        if not jobs:
+            return
+
+        workers = min(16, len(jobs))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(self._fetch_http_peer, host, tgt, src) for host, tgt, src in jobs]
+            for f in futs:
+                try:
+                    f.result()
+                except Exception:
+                    pass
+
+    def scan_lan_subnet_once(self) -> None:
+        """Fast concurrent /24 TCP-port scan fallback for routers that drop Wi-Fi UDP broadcasts."""
+        if self._mock_mode:
+            return
+        if not self._lan_scan_lock.acquire(blocking=False):
+            return
+        try:
+            cfg = self._config_mgr.get()
+            active_ip, _ = resolve_active_bind_ip(cfg.bind_ip)
+            if not active_ip or active_ip.startswith("127.") or active_ip.startswith("169.254."):
+                return
+            try:
+                net = ipaddress.IPv4Network(f"{active_ip}/24", strict=False)
+            except ValueError:
+                return
+
+            port = cfg.http_port
+            candidates = [str(ip) for ip in net.hosts() if str(ip) != active_ip]
+
+            def _probe(ip_str: str) -> Optional[str]:
+                if self._stop_event.is_set():
+                    return None
+                try:
+                    with socket.create_connection((ip_str, port), timeout=LAN_SCAN_TCP_TIMEOUT_SEC):
+                        return ip_str
+                except OSError:
+                    return None
+
+            open_ips: List[str] = []
+            with ThreadPoolExecutor(max_workers=48) as pool:
+                for res in pool.map(_probe, candidates):
+                    if res:
+                        open_ips.append(res)
+
+            if open_ips:
+                with ThreadPoolExecutor(max_workers=min(16, len(open_ips))) as pool:
+                    futs = [pool.submit(self._fetch_http_peer, ip, f"{ip}:{port}", "lan_scan") for ip in open_ips]
+                    for f in futs:
+                        try:
+                            f.result()
+                        except Exception:
+                            pass
+        finally:
+            self._lan_scan_lock.release()
+
+    def _lan_scan_loop(self) -> None:
+        # Initial scan right after startup so peers appear immediately even without UDP broadcast
+        self._stop_event.wait(0.8)
+        while not self._stop_event.is_set():
+            self._lan_scan_wakeup.clear()
+            try:
+                self.scan_lan_subnet_once()
+            except Exception as exc:
+                logger.debug("LAN subnet scan error: %s", exc)
+            self._lan_scan_wakeup.wait(LAN_SCAN_INTERVAL_SEC)
 
     def _static_peers_loop(self) -> None:
         while not self._stop_event.is_set():
