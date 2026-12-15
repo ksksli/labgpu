@@ -22,6 +22,7 @@ if sys.stdout is None or sys.stderr is None:
 import uvicorn
 
 from backend.api import LabGpuAppContext, create_app
+from backend.storage import ensure_windows_firewall_on_startup
 
 logging.basicConfig(
     level=logging.INFO,
@@ -276,6 +277,13 @@ def main():
             return
 
     ctx.start()
+    if sys.platform == "win32" and not mock_mode:
+        threading.Thread(
+            target=ensure_windows_firewall_on_startup,
+            args=(port, cfg.udp_port, cfg.ssh_port_start, cfg.ssh_port_end),
+            name="firewall-auto-setup",
+            daemon=True,
+        ).start()
     fastapi_app = create_app(ctx)
 
     server_config = uvicorn.Config(

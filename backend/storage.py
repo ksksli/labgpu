@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Dict, Set
 
 from .config import ConfigManager, detect_docker_vhdx_path
-from .docker_mgr import DockerManager
+from .docker_mgr import DockerManager, _force_rmtree
 from .models import StorageStats
 
 logger = logging.getLogger("labgpu.storage")
@@ -177,7 +177,7 @@ class StorageManager:
             for child in temp_root.iterdir():
                 if child.is_dir() and child.name.startswith("task_") and child.name not in active_task_ids:
                     reclaimed_bytes += _dir_size_bytes(child)
-                    shutil.rmtree(child, ignore_errors=True)
+                    _force_rmtree(child)
 
         gb = _bytes_to_gb(reclaimed_bytes)
         return {"ok": True, "reclaimed_gb": gb, "message": f"常规清理完成，已释放 {gb:.2f} GB"}
@@ -243,6 +243,35 @@ if (Test-Path $dockerExe) {{ Start-Process $dockerExe }}
         }
 
 
+def check_windows_firewall_ready() -> bool:
+    """Fast read-only check whether LabGPU's 3 inbound Allow rules are enabled and no python Block rule exists."""
+    if os.name != "nt":
+        return True
+    try:
+        res = subprocess.run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "$allow = @(Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -in @('LabGPU HTTP','LabGPU UDP Discovery','LabGPU SSH Pool') -and $_.Enabled -eq 'True' -and $_.Action -eq 'Allow' }).Count; "
+                "$block = @(Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' -and $_.Enabled -eq 'True' -and $_.DisplayName -match 'pythonw?(\\.exe)?$' }).Count; "
+                "Write-Output \"$allow,$block\"",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=8,
+        )
+        out = (res.stdout or "").strip()
+        if "," in out:
+            a, b = out.split(",", 1)
+            return a.isdigit() and int(a) >= 3 and b.isdigit() and int(b) == 0
+    except Exception:
+        pass
+    return False
+
+
 def configure_windows_firewall(http_port: int, udp_port: int, ssh_start: int, ssh_end: int) -> Dict[str, object]:
     """Invoke elevated PowerShell via a temp .ps1 script to cleanly set LabGPU firewall rules and verify."""
     ps_script = Path(tempfile.gettempdir()) / "labgpu_firewall.ps1"
@@ -252,6 +281,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 Remove-NetFirewallRule -DisplayName 'LabGPU HTTP'
 Remove-NetFirewallRule -DisplayName 'LabGPU UDP Discovery'
 Remove-NetFirewallRule -DisplayName 'LabGPU SSH Pool'
+Get-NetFirewallRule | Where-Object {{ $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' -and $_.DisplayName -match 'pythonw?(\\.exe)?$' }} | Remove-NetFirewallRule
 $ErrorActionPreference = 'Stop'
 New-NetFirewallRule -DisplayName 'LabGPU HTTP' -Direction Inbound -Protocol TCP -LocalPort {http_port} -Profile Any -Action Allow | Out-Null
 New-NetFirewallRule -DisplayName 'LabGPU UDP Discovery' -Direction Inbound -Protocol UDP -LocalPort {udp_port} -Profile Any -Action Allow | Out-Null
@@ -298,3 +328,15 @@ New-NetFirewallRule -DisplayName 'LabGPU SSH Pool' -Direction Inbound -Protocol 
         return {"ok": False, "message": "等待管理员 UAC 授权超时，请留意任务栏弹窗"}
     except Exception as exc:
         return {"ok": False, "message": f"无法拉起防火墙配置：{exc}"}
+
+
+def ensure_windows_firewall_on_startup(http_port: int, udp_port: int, ssh_start: int, ssh_end: int) -> None:
+    """Automatically configure Windows firewall on startup if rules are missing (no UAC prompt when already set)."""
+    if os.name != "nt":
+        return
+    if check_windows_firewall_ready():
+        logger.info("Windows firewall rules for LabGPU are already active.")
+        return
+    logger.info("LabGPU Windows firewall rules missing; requesting automatic configuration.")
+    res = configure_windows_firewall(http_port, udp_port, ssh_start, ssh_end)
+    logger.info("Startup firewall setup result: %s", res.get("message", res))

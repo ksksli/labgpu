@@ -5,6 +5,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import string
 import tarfile
 import threading
@@ -74,13 +75,59 @@ def _generate_password(length: int = 12) -> str:
     return "Lg#" + "".join(secrets.choice(alphabet) for _ in range(length - 3))
 
 
-def wrapped_image_name(base_image: str) -> str:
-    if base_image.startswith(WRAPPED_PREFIX):
-        return base_image
-    cleaned = base_image.strip()
-    # Normalize registry/repo:tag -> labgpu-ssh/repo:tag
-    if ":" not in cleaned.split("/")[-1]:
+def _normalize_image_ref(image: str) -> str:
+    cleaned = image.strip()
+    if not cleaned:
+        return ""
+    # Always ensure an explicit tag so docker-py api.pull() never pulls all tags of a repo
+    last_seg = cleaned.split("/")[-1]
+    if ":" not in last_seg and "@" not in last_seg:
         cleaned = f"{cleaned}:latest"
+    return cleaned
+
+
+def _force_rmtree(path: Path, retries: int = 3) -> None:
+    """Remove a directory tree on Windows even when it contains read-only .git files or brief Docker locks."""
+    if not path.exists():
+        return
+
+    def _handle_readonly(func, p, _exc_info):
+        try:
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            func(p)
+        except Exception:
+            pass
+
+    for attempt in range(retries):
+        try:
+            shutil.rmtree(path, onerror=_handle_readonly)
+            if not path.exists():
+                return
+        except Exception:
+            pass
+        if attempt < retries - 1:
+            time.sleep(0.3)
+
+
+def _wait_for_ssh_ready(port: int, timeout_sec: float = 5.0) -> None:
+    """Wait briefly until sshd inside the container emits its SSH banner so clients can connect immediately."""
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5) as s:
+                s.settimeout(0.5)
+                banner = s.recv(32)
+                if banner.startswith(b"SSH-"):
+                    return
+        except OSError:
+            pass
+        time.sleep(0.15)
+
+
+def wrapped_image_name(base_image: str) -> str:
+    cleaned = _normalize_image_ref(base_image)
+    if cleaned.startswith(WRAPPED_PREFIX):
+        return cleaned
     repo_tag = cleaned.split("/")[-1]
     safe = re.sub(r"[^a-zA-Z0-9._:-]+", "-", repo_tag).lower()
     return f"{WRAPPED_PREFIX}{safe}"
@@ -152,6 +199,7 @@ class DockerManager:
         self._lock = threading.RLock()
         self._gpu_locks: Dict[int, threading.Lock] = {}
         self._leases: Dict[int, LeaseInfo] = {}
+        self._reserved_ports: set = set()
         self._pending_gpus: Dict[int, str] = {}
         self._tasks: Dict[str, BuildTaskState] = {}
         self._cancelled_tasks: set = set()
@@ -257,10 +305,7 @@ class DockerManager:
         if temp_root.exists() and temp_root.is_dir():
             for child in temp_root.iterdir():
                 if child.is_dir() and child.name.startswith("task_") and child.name not in active_task_ids:
-                    try:
-                        shutil.rmtree(child, ignore_errors=True)
-                    except Exception:
-                        pass
+                    _force_rmtree(child, retries=1)
         if adopted:
             logger.info("Startup self-heal re-adopted %d running LabGPU container(s).", adopted)
         if removed:
@@ -316,17 +361,38 @@ class DockerManager:
 
     def _allocate_port(self) -> int:
         cfg = self._config_mgr.get()
-        used = {lease.ssh_port for lease in self._leases.values()}
-        for port in range(cfg.ssh_port_start, cfg.ssh_port_end + 1):
-            if port not in used and _is_port_free(port):
-                return port
+        with self._lock:
+            used = {lease.ssh_port for lease in self._leases.values()} | self._reserved_ports
+            for port in range(cfg.ssh_port_start, cfg.ssh_port_end + 1):
+                if port not in used and _is_port_free(port):
+                    self._reserved_ports.add(port)
+                    return port
         raise RuntimeError(f"No free SSH ports in range {cfg.ssh_port_start}-{cfg.ssh_port_end}")
+
+    def _ensure_gpu_borrowable(self, gpu_index: int) -> None:
+        cfg = self._config_mgr.get()
+        if not cfg.sharing_enabled:
+            raise RuntimeError("该节点当前已暂停对外共享")
+        if self._get_gpus_cb is not None:
+            gpus = self._get_gpus_cb()
+            target_gpu = next((g for g in gpus if g.index == gpu_index), None)
+            if target_gpu is None:
+                raise RuntimeError(f"GPU {gpu_index} 不存在")
+            if target_gpu.status == "HOST_BUSY":
+                raise RuntimeError(
+                    f"GPU {gpu_index} 当前正被机主自用（显存占用 {target_gpu.used_vram_mb} MB），暂不可借用"
+                )
+            if target_gpu.status == "PAUSED":
+                raise RuntimeError("该节点当前已暂停对外共享")
 
     def start_lease(self, req: LeaseRequest) -> Tuple[str, Optional[LeaseInfo], str]:
         """
         Start a GPU lease.
         Returns: (status='running'|'building', lease_or_none, task_id)
         """
+        req.image = _normalize_image_ref(req.image)
+        if not req.image:
+            raise RuntimeError("镜像名称不能为空")
         cfg = self._config_mgr.get()
         if not cfg.sharing_enabled:
             raise RuntimeError("该节点当前已暂停对外共享")
@@ -338,17 +404,7 @@ class DockerManager:
             raise RuntimeError(f"GPU {req.gpu_index} 正在处理其他借用请求，请稍后再试")
 
         try:
-            if self._get_gpus_cb is not None:
-                gpus = self._get_gpus_cb()
-                target_gpu = next((g for g in gpus if g.index == req.gpu_index), None)
-                if target_gpu is None:
-                    raise RuntimeError(f"GPU {req.gpu_index} 不存在")
-                if target_gpu.status == "HOST_BUSY":
-                    raise RuntimeError(
-                        f"GPU {req.gpu_index} 当前正被机主自用（显存占用 {target_gpu.used_vram_mb} MB），暂不可借用"
-                    )
-                if target_gpu.status == "PAUSED":
-                    raise RuntimeError("该节点当前已暂停对外共享")
+            self._ensure_gpu_borrowable(req.gpu_index)
 
             with self._lock:
                 if req.gpu_index in self._leases:
@@ -449,6 +505,8 @@ class DockerManager:
                     if task_id in self._cancelled_tasks:
                         self._append_task_log(task_id, "[labgpu] 任务已取消", stage="cancelled")
                         return
+                    if "error" in chunk:
+                        raise RuntimeError(chunk["error"])
                     status = chunk.get("status", "")
                     prog = chunk.get("progress", "")
                     if status:
@@ -489,6 +547,9 @@ class DockerManager:
                 self._append_task_log(task_id, "[labgpu] 任务已取消", stage="cancelled")
                 return
 
+            # Re-verify host state after a potentially long pull/build
+            self._ensure_gpu_borrowable(req.gpu_index)
+
             # Step 3: Start container
             self._append_task_log(task_id, "[docker] 启动单卡 GPU 容器 ...", stage="starting", progress=90)
             lease = self._run_container(req, target_image, task_id)
@@ -516,38 +577,38 @@ class DockerManager:
         ssh_port = self._allocate_port()
         password = _generate_password()
         temp_dir = Path(cfg.temp_workspace_dir) / task_id
-        temp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            temp_dir.mkdir(parents=True, exist_ok=True)
 
-        env = {
-            "LABGPU_SSH_PUBKEY": req.public_key.strip(),
-            "LABGPU_ROOT_PASSWORD": password,
-            "XDG_CACHE_HOME": "/workspace/.cache",
-            "TORCH_HOME": "/workspace/.cache/torch",
-            "HF_HOME": "/workspace/.cache/huggingface",
-            "PIP_CACHE_DIR": "/workspace/.cache/pip",
-            "TMPDIR": "/workspace/.tmp",
-        }
-        labels = {
-            "managed-by": "lab-gpu",
-            "labgpu-gpu-index": str(req.gpu_index),
-            "labgpu-borrower": req.borrower,
-            "labgpu-client-id": req.client_id,
-            "labgpu-task-id": task_id,
-            "labgpu-ssh-port": str(ssh_port),
-        }
+            env = {
+                "LABGPU_SSH_PUBKEY": req.public_key.strip(),
+                "LABGPU_ROOT_PASSWORD": password,
+                "XDG_CACHE_HOME": "/workspace/.cache",
+                "TORCH_HOME": "/workspace/.cache/torch",
+                "HF_HOME": "/workspace/.cache/huggingface",
+                "PIP_CACHE_DIR": "/workspace/.cache/pip",
+                "TMPDIR": "/workspace/.tmp",
+            }
+            labels = {
+                "managed-by": "lab-gpu",
+                "labgpu-gpu-index": str(req.gpu_index),
+                "labgpu-borrower": req.borrower,
+                "labgpu-client-id": req.client_id,
+                "labgpu-task-id": task_id,
+                "labgpu-ssh-port": str(ssh_port),
+            }
 
-        if self._mock_mode:
-            container_id = uuid.uuid4().hex[:12]
-        else:
-            assert self._client is not None
-            device_requests = [
-                DeviceRequest(device_ids=[str(req.gpu_index)], capabilities=[["gpu"]])
-            ]
-            log_config = LogConfig(
-                type=LogConfig.types.JSON,
-                config={"max-size": "50m", "max-file": "1"},
-            )
-            try:
+            if self._mock_mode:
+                container_id = uuid.uuid4().hex[:12]
+            else:
+                assert self._client is not None
+                device_requests = [
+                    DeviceRequest(device_ids=[str(req.gpu_index)], capabilities=[["gpu"]])
+                ]
+                log_config = LogConfig(
+                    type=LogConfig.types.JSON,
+                    config={"max-size": "50m", "max-file": "1"},
+                )
                 container = self._client.containers.run(
                     image=image_name,
                     name=f"labgpu-g{req.gpu_index}-{task_id}",
@@ -563,26 +624,30 @@ class DockerManager:
                     shm_size=f"{cfg.shm_size_gb}g",
                     log_config=log_config,
                 )
-            except Exception:
-                shutil.rmtree(temp_dir, ignore_errors=True)
-                raise
-            container_id = container.short_id
+                container_id = container.short_id
+                _wait_for_ssh_ready(ssh_port, timeout_sec=5.0)
 
-        lease = LeaseInfo(
-            task_id=task_id,
-            gpu_index=req.gpu_index,
-            borrower=req.borrower,
-            client_id=req.client_id,
-            container_id=container_id,
-            image=image_name,
-            ssh_port=ssh_port,
-            password=password,
-            temp_dir=str(temp_dir),
-            started_at=time.time(),
-        )
-        with self._lock:
-            self._leases[req.gpu_index] = lease
-        return lease
+            lease = LeaseInfo(
+                task_id=task_id,
+                gpu_index=req.gpu_index,
+                borrower=req.borrower,
+                client_id=req.client_id,
+                container_id=container_id,
+                image=image_name,
+                ssh_port=ssh_port,
+                password=password,
+                temp_dir=str(temp_dir),
+                started_at=time.time(),
+            )
+            with self._lock:
+                self._leases[req.gpu_index] = lease
+            return lease
+        except Exception:
+            _force_rmtree(temp_dir, retries=1)
+            raise
+        finally:
+            with self._lock:
+                self._reserved_ports.discard(ssh_port)
 
     def get_task(self, task_id: str) -> Optional[BuildTaskState]:
         with self._lock:
@@ -598,7 +663,7 @@ class DockerManager:
 
     def start_prepull_image(self, base_image: str) -> str:
         """Pre-pull a base image and build its labgpu-ssh wrapper locally without starting a container."""
-        image_clean = base_image.strip()
+        image_clean = _normalize_image_ref(base_image)
         if not image_clean:
             raise RuntimeError("镜像名称不能为空")
         if not self.is_available():
@@ -660,6 +725,8 @@ class DockerManager:
                     if task_id in self._cancelled_tasks:
                         self._append_task_log(task_id, "[labgpu] 任务已取消", stage="cancelled")
                         return
+                    if "error" in chunk:
+                        raise RuntimeError(chunk["error"])
                     status = chunk.get("status", "")
                     prog = chunk.get("progress", "")
                     if status:
@@ -757,6 +824,4 @@ class DockerManager:
                 logger.warning("Error removing container %s: %s", lease.container_id, exc)
 
         if lease.temp_dir:
-            p = Path(lease.temp_dir)
-            if p.exists():
-                shutil.rmtree(p, ignore_errors=True)
+            _force_rmtree(Path(lease.temp_dir))
