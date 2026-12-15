@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -99,6 +99,9 @@ class LocalLeaseStore:
         if self._data.pop(self.key(node_id, gpu_index), None) is not None:
             self._save()
 
+    def list_all(self) -> List[dict]:
+        return [dict(v) for v in self._data.values()]
+
 
 class LabGpuAppContext:
     def __init__(self, mock_mode: bool = False):
@@ -159,6 +162,14 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def restrict_local_ui_api(request: Request, call_next):
+        if request.url.path.startswith("/api/ui/"):
+            client_host = request.client.host if request.client else ""
+            if client_host not in ("127.0.0.1", "::1", "localhost"):
+                return JSONResponse(status_code=403, content={"detail": "Local UI API is restricted to localhost"})
+        return await call_next(request)
 
     def _verify_token(x_labgpu_token: Optional[str]) -> None:
         cfg = ctx.config_mgr.get()
@@ -270,11 +281,15 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
 
         # Collect all active leases belonging to this client_id across peers
         my_leases = []
+        active_lease_keys = set()
+        online_peer_ids = set()
         for peer in peers:
             if not peer.online:
                 continue
+            online_peer_ids.add(peer.node_id)
             for gpu in peer.gpus:
                 if gpu.status == "ALLOCATED" and gpu.lease and gpu.lease.client_id == cfg.client_id:
+                    active_lease_keys.add((peer.node_id, gpu.index))
                     cached = ctx.lease_store.get(peer.node_id, gpu.index)
                     if not cached or cached.get("container_id") != gpu.lease.container_id or cached.get("ssh_port") != gpu.lease.ssh_port:
                         # Auto-heal ~/.ssh/config if user closed the drawer during async build or restarted client
@@ -300,6 +315,15 @@ def create_app(ctx: LabGpuAppContext) -> FastAPI:
                             "image": gpu.lease.image,
                         }
                     )
+
+        # Clean up stale local SSH config entries for leases forcefully stopped on an online host
+        for rec in ctx.lease_store.list_all():
+            nid = rec.get("node_id")
+            gidx = rec.get("gpu_index")
+            if nid in online_peer_ids and (nid, gidx) not in active_lease_keys:
+                if rec.get("alias"):
+                    remove_ssh_host(rec["alias"])
+                ctx.lease_store.remove(nid, gidx)
 
         return {
             "self_node": self_node.model_dump(),

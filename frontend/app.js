@@ -302,18 +302,22 @@ function renderGpuRow(node, gpu, clientId) {
   const usedGb = mbToGb(gpu.used_vram_mb);
   const pct = gpu.total_vram_mb ? Math.min(100, Math.round((gpu.used_vram_mb / gpu.total_vram_mb) * 100)) : 0;
   const isIdle = gpu.status === 'IDLE';
+  const dockerReady = node.docker_available !== false;
   const isMine = gpu.status === 'ALLOCATED' && gpu.lease && gpu.lease.client_id === clientId;
-  const isMuted = !isIdle && !isMine;
+  const isMuted = !(isIdle && dockerReady) && !isMine;
 
   const fillCls =
-    isIdle ? 'fill-idle' :
+    (isIdle && dockerReady) ? 'fill-idle' :
     gpu.status === 'ALLOCATED' ? 'fill-allocated' :
     gpu.status === 'HOST_BUSY' ? 'fill-busy' : 'fill-paused';
 
   let statusHtml = '';
   let actionHtml = '';
 
-  if (isIdle) {
+  if (isIdle && !dockerReady) {
+    statusHtml = `<span class="status-plain">Docker 未启动</span>`;
+    actionHtml = `<button class="btn btn-flat btn-sm" disabled>不可用</button>`;
+  } else if (isIdle) {
     statusHtml = `<span class="hero-chip chip-idle"><span class="chip-dot"></span>空闲</span>`;
     actionHtml = `<button class="btn btn-solid btn-sm" data-borrow="${escapeHtml(JSON.stringify({ nodeId: node.node_id, gpuIndex: gpu.index }))}">借用</button>`;
   } else if (gpu.status === 'ALLOCATED' && gpu.lease) {

@@ -47,13 +47,19 @@ fi
 if [ -n "$LABGPU_ROOT_PASSWORD" ]; then
   echo "root:$LABGPU_ROOT_PASSWORD" | chpasswd
 fi
+# Ensure SSH host keys exist on minimal base images
+if [ ! -f /etc/ssh/ssh_host_ed25519_key ] && [ ! -f /etc/ssh/ssh_host_rsa_key ]; then
+  ssh-keygen -A >/dev/null 2>&1 || true
+fi
 # Persist container env (PATH/conda, CUDA, cache redirects) for both login and non-interactive SSH sessions
 : > /etc/profile.d/labgpu-env.sh
 : > /etc/environment
 while IFS='=' read -r -d '' k v; do
+  [[ "$k" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
   case "$k" in
     LABGPU_SSH_PUBKEY|LABGPU_ROOT_PASSWORD|HOSTNAME|PWD|OLDPWD|SHLVL|_|HOME) continue ;;
   esac
+  [[ "$v" == *$'\n'* ]] && continue
   printf '%s=%s\n' "$k" "$v" >> /etc/environment
   printf 'export %s=%q\n' "$k" "$v" >> /etc/profile.d/labgpu-env.sh
 done < /proc/1/environ
@@ -98,7 +104,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN {mirror_cmd}apt-get update && \\
     apt-get install -y --no-install-recommends openssh-server git tmux rsync vim htop ca-certificates && \\
     rm -rf /var/lib/apt/lists/* && \\
-    mkdir -p /var/run/sshd /root/.ssh /workspace && \\
+    mkdir -p /var/run/sshd /root/.ssh /workspace /etc/ssh/sshd_config.d && \\
+    printf 'PermitRootLogin yes\\nPubkeyAuthentication yes\\nPasswordAuthentication yes\\nUsePAM yes\\n' > /etc/ssh/sshd_config.d/00-labgpu.conf && \\
     sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config && \\
     sed -i 's/^#\\?PubkeyAuthentication.*/PubkeyAuthentication yes/' /etc/ssh/sshd_config && \\
     sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config && \\
@@ -200,13 +207,44 @@ class DockerManager:
             return self._gpu_locks[gpu_index]
 
     def cleanup_orphans_on_startup(self) -> int:
-        """Self-heal on startup: remove leftover lab-gpu containers and orphan temp subdirectories."""
+        """Self-heal on startup: re-adopt running LabGPU containers, remove exited ones and orphan temp dirs."""
         removed = 0
+        adopted = 0
         cfg = self._config_mgr.get()
+        active_task_ids = set()
+
         if self.is_available() and not self._mock_mode and self._client is not None:
             try:
                 containers = self._client.containers.list(all=True, filters={"label": "managed-by=lab-gpu"})
                 for c in containers:
+                    labels = c.labels or {}
+                    if c.status == "running" and "labgpu-gpu-index" in labels and "labgpu-task-id" in labels:
+                        try:
+                            gpu_idx = int(labels["labgpu-gpu-index"])
+                            task_id = str(labels["labgpu-task-id"])
+                            ssh_port = int(labels.get("labgpu-ssh-port", 0))
+                            if gpu_idx not in self._leases and ssh_port > 0:
+                                temp_dir = str(Path(cfg.temp_workspace_dir) / task_id)
+                                img_name = (c.image.tags[0] if c.image and c.image.tags else c.attrs.get("Config", {}).get("Image", ""))
+                                lease = LeaseInfo(
+                                    task_id=task_id,
+                                    gpu_index=gpu_idx,
+                                    borrower=str(labels.get("labgpu-borrower", "lab-user")),
+                                    client_id=str(labels.get("labgpu-client-id", "")),
+                                    container_id=c.short_id,
+                                    image=img_name,
+                                    ssh_port=ssh_port,
+                                    password=None,
+                                    temp_dir=temp_dir,
+                                    started_at=time.time(),
+                                )
+                                with self._lock:
+                                    self._leases[gpu_idx] = lease
+                                active_task_ids.add(task_id)
+                                adopted += 1
+                                continue
+                        except Exception as exc:
+                            logger.warning("Could not re-adopt running container %s: %s", c.short_id, exc)
                     try:
                         c.remove(force=True, v=True)
                         removed += 1
@@ -218,11 +256,13 @@ class DockerManager:
         temp_root = Path(cfg.temp_workspace_dir)
         if temp_root.exists() and temp_root.is_dir():
             for child in temp_root.iterdir():
-                if child.is_dir() and child.name.startswith("task_"):
+                if child.is_dir() and child.name.startswith("task_") and child.name not in active_task_ids:
                     try:
                         shutil.rmtree(child, ignore_errors=True)
                     except Exception:
                         pass
+        if adopted:
+            logger.info("Startup self-heal re-adopted %d running LabGPU container(s).", adopted)
         if removed:
             logger.info("Startup self-heal removed %d lingering LabGPU container(s).", removed)
         return removed
@@ -324,7 +364,7 @@ class DockerManager:
                 lease = self._run_container(req, req.image, task_id)
                 return "running", lease, task_id
 
-            if target_image in ready_names and not req.pull_if_missing:
+            if target_image in ready_names:
                 lease = self._run_container(req, target_image, task_id)
                 return "running", lease, task_id
 
@@ -507,21 +547,25 @@ class DockerManager:
                 type=LogConfig.types.JSON,
                 config={"max-size": "50m", "max-file": "1"},
             )
-            container = self._client.containers.run(
-                image=image_name,
-                name=f"labgpu-g{req.gpu_index}-{task_id}",
-                detach=True,
-                ports={"22/tcp": ssh_port},
-                volumes={str(temp_dir): {"bind": "/workspace", "mode": "rw"}},
-                working_dir="/workspace",
-                environment=env,
-                labels=labels,
-                device_requests=device_requests,
-                nano_cpus=int(cfg.max_cpu_cores * 1_000_000_000),
-                mem_limit=f"{cfg.max_memory_gb}g",
-                shm_size=f"{cfg.shm_size_gb}g",
-                log_config=log_config,
-            )
+            try:
+                container = self._client.containers.run(
+                    image=image_name,
+                    name=f"labgpu-g{req.gpu_index}-{task_id}",
+                    detach=True,
+                    ports={"22/tcp": ssh_port},
+                    volumes={str(temp_dir): {"bind": "/workspace", "mode": "rw"}},
+                    working_dir="/workspace",
+                    environment=env,
+                    labels=labels,
+                    device_requests=device_requests,
+                    nano_cpus=int(cfg.max_cpu_cores * 1_000_000_000),
+                    mem_limit=f"{cfg.max_memory_gb}g",
+                    shm_size=f"{cfg.shm_size_gb}g",
+                    log_config=log_config,
+                )
+            except Exception:
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                raise
             container_id = container.short_id
 
         lease = LeaseInfo(
